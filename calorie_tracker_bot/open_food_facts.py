@@ -1,0 +1,163 @@
+from __future__ import annotations
+
+import logging
+import time
+from typing import Any
+
+import httpx
+
+from .domain import OpenFoodFactsMatch
+from .nutrition import extract_nutrition_per_100g
+
+logger = logging.getLogger(__name__)
+
+
+class OpenFoodFactsClient:
+    def __init__(
+        self,
+        user_agent: str,
+        base_url: str = "https://world.openfoodfacts.org",
+        timeout_seconds: float = 12,
+    ) -> None:
+        self.user_agent = user_agent
+        self.base_url = base_url.rstrip("/")
+        self.timeout_seconds = timeout_seconds
+
+    async def search_best_match(self, query: str) -> OpenFoodFactsMatch | None:
+        matches = await self.search(query, page_size=5)
+        best = matches[0] if matches else None
+        if best:
+            logger.info(
+                "Open Food Facts best match | query=%r | product=%r | confidence=%.2f",
+                query,
+                best.product_name,
+                best.confidence,
+            )
+        else:
+            logger.info("Open Food Facts no match | query=%r", query)
+        return best
+
+    async def search(self, query: str, page_size: int = 5) -> list[OpenFoodFactsMatch]:
+        if not query.strip():
+            logger.info("Open Food Facts search skipped for empty query")
+            return []
+
+        started = time.perf_counter()
+        logger.info("Open Food Facts search started | query=%r | page_size=%s", query, page_size)
+        params = {
+            "search_terms": query,
+            "search_simple": 1,
+            "action": "process",
+            "json": 1,
+            "page_size": page_size,
+            "fields": ",".join(
+                [
+                    "code",
+                    "product_name",
+                    "generic_name",
+                    "brands",
+                    "nutriments",
+                    "ingredients_text",
+                    "allergens_tags",
+                    "labels_tags",
+                    "categories_tags",
+                ]
+            ),
+        }
+        headers = {"User-Agent": self.user_agent}
+        async with httpx.AsyncClient(timeout=self.timeout_seconds, headers=headers) as client:
+            try:
+                response = await client.get(f"{self.base_url}/cgi/search.pl", params=params)
+                response.raise_for_status()
+                payload = response.json()
+            except httpx.HTTPStatusError as exc:
+                elapsed_ms = int((time.perf_counter() - started) * 1000)
+                logger.warning(
+                    "Open Food Facts search unavailable; falling back to AI estimate | query=%r | status=%s | elapsed_ms=%s",
+                    query,
+                    exc.response.status_code,
+                    elapsed_ms,
+                )
+                return []
+            except Exception as exc:
+                elapsed_ms = int((time.perf_counter() - started) * 1000)
+                logger.warning(
+                    "Open Food Facts search failed; falling back to AI estimate | query=%r | error=%s | elapsed_ms=%s",
+                    query,
+                    exc,
+                    elapsed_ms,
+                )
+                return []
+
+        products = payload.get("products") or []
+        matches = [
+            self._product_to_match(query=query, product=product, rank=index)
+            for index, product in enumerate(products)
+            if self._has_useful_nutrition(product)
+        ]
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        logger.info(
+            "Open Food Facts search completed | query=%r | products=%s | useful_matches=%s | elapsed_ms=%s",
+            query,
+            len(products),
+            len(matches),
+            elapsed_ms,
+        )
+        return matches
+
+    def _product_to_match(
+        self,
+        query: str,
+        product: dict[str, Any],
+        rank: int,
+    ) -> OpenFoodFactsMatch:
+        name = (
+            product.get("product_name")
+            or product.get("generic_name")
+            or product.get("brands")
+            or query
+        )
+        nutrition = extract_nutrition_per_100g(product.get("nutriments") or {})
+        rank_score = max(0.45, 0.9 - (rank * 0.08))
+        name_score = _simple_name_score(query, str(name))
+        confidence = round((rank_score + name_score) / 2, 2)
+        return OpenFoodFactsMatch(
+            query=query,
+            product_name=str(name),
+            code=product.get("code"),
+            confidence=confidence,
+            nutrition_per_100g=nutrition,
+            ingredients_text=product.get("ingredients_text") or "",
+            allergens=_clean_tags(product.get("allergens_tags") or []),
+            labels=_clean_tags(product.get("labels_tags") or []),
+            raw={
+                "brands": product.get("brands"),
+                "categories_tags": product.get("categories_tags") or [],
+            },
+        )
+
+    @staticmethod
+    def _has_useful_nutrition(product: dict[str, Any]) -> bool:
+        nutriments = product.get("nutriments") or {}
+        nutrition = extract_nutrition_per_100g(nutriments)
+        return "calories" in nutrition or any(
+            key in nutrition for key in ("protein_g", "carbs_g", "fat_g")
+        )
+
+
+def _simple_name_score(query: str, name: str) -> float:
+    query_terms = {term for term in query.lower().split() if len(term) > 2}
+    name_terms = {term for term in name.lower().split() if len(term) > 2}
+    if not query_terms or not name_terms:
+        return 0.55
+    overlap = len(query_terms & name_terms)
+    return min(0.95, 0.45 + (overlap / len(query_terms)) * 0.5)
+
+
+def _clean_tags(tags: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    for tag in tags:
+        if ":" in tag:
+            tag = tag.split(":", 1)[1]
+        cleaned.append(tag.replace("-", " "))
+    return cleaned
