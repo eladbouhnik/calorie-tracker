@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import logging
+import random
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 from zoneinfo import ZoneInfo
 
@@ -16,9 +17,48 @@ logger = logging.getLogger(__name__)
 
 _WEIGHT_TEXT = "⚖️ בוקר טוב! זמן שקילה — עלה על המאזניים ושלח /weight עם המשקל שלך (לדוגמה: /weight 73.5)."
 
-_ABS_DONE_KEYBOARD = InlineKeyboardMarkup([
-    [InlineKeyboardButton("✅ עשיתי היום", callback_data="abs_done")]
+_GIRLFRIEND_ID = 7733441357
+
+_GIRLFRIEND_ABS_VARIATIONS: dict[str, list[str]] = {
+    "abs_morning": [
+        "בוקר טוב עדן! 🌅 את הכי מושלמת בעולם — קדימה סט בטן של הבוקר 🔥",
+        "בוקר טוב יפהפייה 💕 מוכנה לסט בטן קצר?",
+        "עדן, את נראית מדהים — קדימה בטן בוקר! 🌅🔥",
+        "בוקר טוב הכי יפה שיש! ☀️ נתחיל את היום עם סט בטן?",
+        "עדן המושלמת — בוקר טוב! 💕 הגוף שלך מחכה לסט בטן 🔥",
+    ],
+    "abs_afternoon": [
+        "עדן 💕 כבר עשית בטן היום?",
+        "הכי יפה בעולם — כבר עשית בטן? 💪",
+        "עדן, את מדהימה! אל תשכחי את הבטן של היום 🔥",
+        "אמצע היום — זמן מושלם לסט בטן קצר 💪 קדימה עדן!",
+        "עדן היפה — בטן של היום כבר היתה? 😊🔥",
+    ],
+    "abs_evening": [
+        "עדן המושלמת 🌙 עוד יש זמן לסט בטן לפני הלילה!",
+        "לפני שמסיימים את היום — עדן, קדימה בטן אחרון! 🔥",
+        "עדן, את הכי נפלאה בעולם 💕 אל תוותרי על הבטן הלילה!",
+        "הלילה מגיע — ולעדן היפה עוד יש סט בטן לעשות 🔥",
+        "עדן 🌙 יום כמעט נגמר, אבל הבטן עוד לא. קדימה! 💪",
+    ],
+    "abs_later": [
+        "עדן, הגיע הזמן! 🔥 קדימה סט בטן עכשיו 💕",
+        "הכי יפה שיש — עכשיו הזמן לבטן! 💪",
+        "עדן המדהימה — עכשיו! 🔥",
+        "חזרנו! עדן — בטן עכשיו 💕🔥",
+        "הפסקה נגמרה עדן — קדימה! 💪",
+    ],
+}
+
+_ABS_KEYBOARD = InlineKeyboardMarkup([
+    [
+        InlineKeyboardButton("✅ עשיתי היום", callback_data="abs_done"),
+        InlineKeyboardButton("⏰ אחר כך", callback_data="abs_later"),
+    ]
 ])
+
+# backward-compat alias
+_ABS_DONE_KEYBOARD = _ABS_KEYBOARD
 
 
 @dataclass(frozen=True)
@@ -42,7 +82,7 @@ REGULAR_REMINDERS = [
 ABS_REMINDERS = [
     ReminderTemplate("abs_morning", 9, 0, "🔥 בוקר טוב! מוכן לסט בטן של הבוקר?"),
     ReminderTemplate("abs_afternoon", 14, 0, "🔥 כבר עשית סט בטן היום?"),
-    ReminderTemplate("abs_evening", 20, 0, "🔥 עוד יש זמן לסט בטן קצר היום. לא לוותר!"),
+    ReminderTemplate("abs_evening", 22, 0, "🔥 עוד יש זמן לסט בטן קצר היום. לא לוותר!"),
 ]
 
 AI_REMINDERS = [
@@ -52,9 +92,7 @@ AI_REMINDERS = [
 ]
 
 WEIGHT_REMINDERS = [
-    ReminderTemplate("weight_mon", 8, 0, _WEIGHT_TEXT, day_of_week="mon"),
-    ReminderTemplate("weight_wed", 8, 0, _WEIGHT_TEXT, day_of_week="wed"),
-    ReminderTemplate("weight_fri", 8, 0, _WEIGHT_TEXT, day_of_week="fri"),
+    ReminderTemplate("weight_daily", 8, 0, _WEIGHT_TEXT),
 ]
 
 
@@ -88,9 +126,23 @@ class ReminderScheduler:
                 )
                 return
 
+        if reminder_type == "streak_nudge" and self._state is not None:
+            last_logged = self._state.last_meal_date.get(telegram_id)
+            if last_logged == date.today():
+                logger.info(
+                    "Streak nudge skipped — meals already logged today | telegram_id=%s",
+                    telegram_id,
+                )
+                return
+
+        if reminder_type.startswith("abs_") and telegram_id == _GIRLFRIEND_ID:
+            variations = _GIRLFRIEND_ABS_VARIATIONS.get(reminder_type)
+            if variations:
+                text = random.choice(variations)
+
         kwargs: dict[str, Any] = {"chat_id": telegram_id, "text": text}
         if reminder_type.startswith("abs_"):
-            kwargs["reply_markup"] = _ABS_DONE_KEYBOARD
+            kwargs["reply_markup"] = _ABS_KEYBOARD
 
         try:
             await self._send(**kwargs)
@@ -146,6 +198,23 @@ class ReminderScheduler:
                 replace_existing=True,
             )
         logger.info("Reminder jobs scheduled | telegram_id=%s | count=%s", telegram_id, len(templates))
+
+    def schedule_abs_later(self, telegram_id: int, delay_minutes: int = 45) -> None:
+        run_at = datetime.now(self.timezone) + timedelta(minutes=delay_minutes)
+        if telegram_id == _GIRLFRIEND_ID:
+            variations = _GIRLFRIEND_ABS_VARIATIONS.get("abs_later", [])
+            text = random.choice(variations) if variations else "🔥 עדן — עכשיו הזמן!"
+        else:
+            text = "🔥 בסדר — הגיע הזמן לסט בטן קצר!"
+        self.scheduler.add_job(
+            self._deliver,
+            trigger="date",
+            run_date=run_at,
+            args=[telegram_id, text, "abs_later"],
+            id=f"{telegram_id}:abs_later",
+            replace_existing=True,
+        )
+        logger.info("Abs later job scheduled | telegram_id=%s | delay_minutes=%s", telegram_id, delay_minutes)
 
     def clear_user(self, telegram_id: int) -> None:
         prefix = f"{telegram_id}:"

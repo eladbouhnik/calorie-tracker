@@ -23,6 +23,7 @@ from .config import Settings
 from .domain import DietPlan, FoodAnalysis, FoodItemEstimate, MealIdentification, UserProfile
 from .formatting import (
     format_all_time_stats,
+    format_day_detail,
     format_food_analysis,
     format_meal_suggestions,
     format_plan,
@@ -236,7 +237,7 @@ async def today_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not meals:
         await update.effective_message.reply_text(message("today_no_meals"))
         return
-    await update.effective_message.reply_text(format_today_summary(totals, plan, meals))
+    await update.effective_message.reply_text(format_today_summary(totals, plan, meals, now=now))
 
 
 async def week_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -253,7 +254,12 @@ async def week_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not has_any:
         await update.effective_message.reply_text(message("week_no_data"))
         return
-    await update.effective_message.reply_text(format_week_summary(weekly, plan))
+    day_buttons = [
+        InlineKeyboardButton(_short_day_label(d["date"]), callback_data=f"stats_day_{d['date']}")
+        for d in weekly if d.get("meals", 0) > 0
+    ]
+    reply_markup = InlineKeyboardMarkup([day_buttons[i:i+4] for i in range(0, len(day_buttons), 4)]) if day_buttons else None
+    await update.effective_message.reply_text(format_week_summary(weekly, plan), reply_markup=reply_markup)
 
 
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -342,29 +348,18 @@ async def edit_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.effective_message.reply_text(_missing_profile_or_plan_message(services, telegram_id))
         return
     user_row, profile, plan = loaded
-    food = services.repo.last_food(user_row["id"])
-    if not food:
+    meals = services.repo.recent_foods(user_row["id"], limit=10)
+    if not meals:
         await update.effective_message.reply_text(message("no_meal_to_edit"))
         return
-    analysis = _food_analysis_from_row(food)
-    identification = MealIdentification(
-        visible_items=[FoodItemEstimate(name=food.get("name", "ארוחה"), confidence=float(food.get("confidence") or 0.5))],
-        search_terms=[food.get("name", "")],
-        notes="",
-    )
-    services.state.pending_meals[telegram_id] = PendingMeal(
-        identification=identification,
-        analysis=analysis,
-        open_food_facts_matches=[],
-        telegram_file_id=food.get("telegram_file_id") or "",
-        image_bytes=b"",
-        mime_type="",
-        edit_food_id=food["id"],
-    )
-    logger.info("Edit loaded last meal | telegram_id=%s | food_id=%s", telegram_id, food["id"])
+    if len(meals) == 1:
+        await _do_edit_meal(update.effective_message, services, telegram_id, meals[0])
+        return
+    services.state.pending_edit_list[telegram_id] = [m["id"] for m in meals]
+    logger.info("Edit meal picker shown | telegram_id=%s | count=%s", telegram_id, len(meals))
     await update.effective_message.reply_text(
-        message("edit_meal_loaded").format(summary=format_food_analysis(analysis)),
-        reply_markup=_make_meal_keyboard(),
+        "בחר ארוחה לעריכה:",
+        reply_markup=_make_meal_selection_keyboard(meals, "edit_sel"),
     )
 
 
@@ -376,17 +371,18 @@ async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not row:
         await update.effective_message.reply_text(message("need_onboarding"))
         return
-    food = services.repo.last_food(row["id"])
-    if not food:
+    meals = services.repo.recent_foods(row["id"], limit=10)
+    if not meals:
         await update.effective_message.reply_text(message("no_meal_to_delete"))
         return
-    fv = (food.get("food_values") or [{}])[0]
-    calories = float(fv.get("calories") or 0)
-    services.state.pending_delete[telegram_id] = food["id"]
-    logger.info("Delete pending | telegram_id=%s | food_id=%s", telegram_id, food["id"])
+    if len(meals) == 1:
+        await _do_delete_confirm(update.effective_message, services, telegram_id, meals[0])
+        return
+    services.state.pending_delete_list[telegram_id] = [m["id"] for m in meals]
+    logger.info("Delete meal picker shown | telegram_id=%s | count=%s", telegram_id, len(meals))
     await update.effective_message.reply_text(
-        message("delete_confirm_prompt").format(name=food.get("name", "ארוחה"), calories=calories),
-        reply_markup=_make_delete_keyboard(),
+        "בחר ארוחה למחיקה:",
+        reply_markup=_make_meal_selection_keyboard(meals, "del_sel"),
     )
 
 
@@ -405,7 +401,7 @@ async def reset_plan_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def test_reminders_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    from .reminders import ABS_REMINDERS, AI_REMINDERS, REGULAR_REMINDERS, WEIGHT_REMINDERS, _ABS_DONE_KEYBOARD
+    from .reminders import ABS_REMINDERS, AI_REMINDERS, REGULAR_REMINDERS, WEIGHT_REMINDERS, _ABS_KEYBOARD
     services = _services(context)
     telegram_id = _telegram_id(update)
     logger.info("Command /test_reminders received | telegram_id=%s", telegram_id)
@@ -418,7 +414,7 @@ async def test_reminders_command(update: Update, context: ContextTypes.DEFAULT_T
     for template in templates:
         kwargs: dict[str, Any] = {"text": f"[{template.reminder_type}] {template.text}"}
         if template.reminder_type.startswith("abs_"):
-            kwargs["reply_markup"] = _ABS_DONE_KEYBOARD
+            kwargs["reply_markup"] = _ABS_KEYBOARD
         await update.effective_message.reply_text(**kwargs)
     logger.info("Test reminders sent | telegram_id=%s | count=%s", telegram_id, len(templates))
 
@@ -449,7 +445,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     elif data == "meal_correct":
         await _dismiss_keyboard(query)
-        await query.message.reply_text(message("meal_correct_prompt"))
+        pending = services.state.pending_meals.get(telegram_id)
+        if pending:
+            current_summary = f"נוכחי: {pending.analysis.name} | {pending.analysis.calories:g} קק״ל\n\n"
+        else:
+            current_summary = ""
+        await query.message.reply_text(f"{current_summary}{message('meal_correct_prompt')}")
 
     elif data == "meal_delete_confirm":
         await _dismiss_keyboard(query)
@@ -506,6 +507,92 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         services.state.abs_done_today[telegram_id] = date.today()
         logger.info("Abs done marked for today | telegram_id=%s", telegram_id)
         await query.message.reply_text("💪 כל הכבוד! לא יהיו יותר תזכורות בטן להיום.")
+
+    elif data == "abs_later":
+        await _dismiss_keyboard(query)
+        services.reminders.schedule_abs_later(telegram_id, delay_minutes=45)
+        logger.info("Abs later requested | telegram_id=%s", telegram_id)
+        await query.message.reply_text("⏰ בסדר, אזכיר לך בעוד 45 דקות 👍")
+
+    elif data in ("suggestion_pick_0", "suggestion_pick_1", "suggestion_pick_2"):
+        await _dismiss_keyboard(query)
+        suggestion = services.state.pending_suggestion_feedback.pop(telegram_id, None)
+        if suggestion:
+            idx = int(data.split("_")[-1])
+            services.repo.save_meal_suggestion_feedback(
+                user_id=suggestion["user_id"],
+                suggestion_id=suggestion["id"],
+                feedback_text=f"בחר אפשרות {idx + 1}",
+                selected_option_index=idx,
+            )
+            logger.info("Suggestion picked | telegram_id=%s | index=%s", telegram_id, idx)
+        await query.message.reply_text(message("suggestion_saved"))
+
+    elif data == "suggestion_feedback":
+        await _dismiss_keyboard(query)
+        if telegram_id not in services.state.pending_suggestion_feedback:
+            return
+        await query.message.reply_text("מה לא מצא חן בעיניך? אכתוב הצעות חדשות בהתאם 📝")
+
+    elif data == "suggestion_regenerate":
+        await _dismiss_keyboard(query)
+        suggestion = services.state.pending_suggestion_feedback.pop(telegram_id, None)
+        if suggestion:
+            services.repo.save_meal_suggestion_feedback(
+                user_id=suggestion["user_id"],
+                suggestion_id=suggestion["id"],
+                feedback_text="ביקש הצעות חדשות",
+                selected_option_index=None,
+            )
+        await _generate_and_send_suggestions(query.message, services, telegram_id)
+
+    elif data == "suggestion_dismiss":
+        await _dismiss_keyboard(query)
+        services.state.pending_suggestion_feedback.pop(telegram_id, None)
+
+    elif data.startswith("stats_day_"):
+        date_str = data[len("stats_day_"):]
+        loaded = _load_profile_and_plan(services, telegram_id)
+        if not loaded:
+            await query.message.reply_text(_missing_profile_or_plan_message(services, telegram_id))
+            return
+        user_row, profile, plan = loaded
+        tz = ZoneInfo(services.settings.app_timezone)
+        target_date = date.fromisoformat(date_str)
+        day_start = datetime(target_date.year, target_date.month, target_date.day, tzinfo=tz)
+        day_end = day_start + timedelta(days=1)
+        totals = services.repo.daily_macro_totals(user_row["id"], day_start.isoformat(), day_end.isoformat())
+        meals = services.repo.foods_between(user_row["id"], day_start.isoformat(), day_end.isoformat())
+        label = _short_day_label(date_str)
+        await query.message.reply_text(format_day_detail(label, totals, plan, meals, tz=tz))
+
+    elif data.startswith("edit_sel_"):
+        await _dismiss_keyboard(query)
+        idx = int(data.split("_")[-1])
+        food_ids = services.state.pending_edit_list.pop(telegram_id, [])
+        if not food_ids or idx >= len(food_ids):
+            await query.message.reply_text("ארוחה לא נמצאה.")
+            return
+        food = services.repo.get_food_by_id(food_ids[idx])
+        if not food:
+            await query.message.reply_text("ארוחה לא נמצאה.")
+            return
+        logger.info("Edit meal selected | telegram_id=%s | food_id=%s", telegram_id, food_ids[idx])
+        await _do_edit_meal(query.message, services, telegram_id, food)
+
+    elif data.startswith("del_sel_"):
+        await _dismiss_keyboard(query)
+        idx = int(data.split("_")[-1])
+        food_ids = services.state.pending_delete_list.pop(telegram_id, [])
+        if not food_ids or idx >= len(food_ids):
+            await query.message.reply_text("ארוחה לא נמצאה.")
+            return
+        food = services.repo.get_food_by_id(food_ids[idx])
+        if not food:
+            await query.message.reply_text("ארוחה לא נמצאה.")
+            return
+        logger.info("Delete meal selected | telegram_id=%s | food_id=%s", telegram_id, food_ids[idx])
+        await _do_delete_confirm(query.message, services, telegram_id, food)
 
     elif data == "photo_add_more":
         pending = services.state.pending_meals.get(telegram_id)
@@ -672,9 +759,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await _handle_meal_review_text(update, services, telegram_id, text)
         return
 
-    if telegram_id in services.state.latest_suggestions:
-        logger.info("Routing text to suggestion feedback | telegram_id=%s", telegram_id)
-        await _handle_suggestion_feedback(update, services, telegram_id, text)
+    if telegram_id in services.state.pending_suggestion_feedback:
+        logger.info("Routing text to suggestion freeform feedback | telegram_id=%s", telegram_id)
+        await _handle_suggestion_freeform_feedback(update, services, telegram_id, text)
         return
 
     row = services.repo.get_user_by_telegram_id(telegram_id)
@@ -695,7 +782,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     history = services.state.chat_histories.get(telegram_id, [])
     intent = await services.ai.classify_and_respond(text, profile, plan, today_totals, history)
     if intent.intent == "food_log":
-        await _process_text_meal(update, services, telegram_id, row, profile, plan, text)
+        await _process_text_meal(update, services, telegram_id, row, profile, plan, text, identification=intent.food_identification)
     else:
         chat_history = services.state.chat_histories.setdefault(telegram_id, [])
         chat_history.append({"role": "user", "content": text})
@@ -723,21 +810,23 @@ async def plan_food(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     end = start + timedelta(days=1)
     today_foods = services.repo.foods_between(user_row["id"], start.isoformat(), end.isoformat())
     feedback = services.repo.recent_suggestion_feedback(user_row["id"])
+    recent_history = services.repo.recent_foods(user_row["id"], limit=20)
     logger.info(
-        "Generating meal suggestions | telegram_id=%s | user_id=%s | today_foods=%s | feedback_rows=%s",
+        "Generating meal suggestions | telegram_id=%s | user_id=%s | today_foods=%s | feedback_rows=%s | history=%s",
         telegram_id,
         user_row["id"],
         len(today_foods),
         len(feedback),
+        len(recent_history),
     )
 
-    response = await services.ai.suggest_meals(profile, plan, today_foods, feedback, now)
+    response = await services.ai.suggest_meals(profile, plan, today_foods, feedback, now, recent_history)
     suggestion = services.repo.save_meal_suggestion(
         user_id=user_row["id"],
         options=[option.model_dump(mode="json") for option in response.options],
         context={"now": now.isoformat(), "today_food_count": len(today_foods)},
     )
-    services.state.latest_suggestions[telegram_id] = {
+    services.state.pending_suggestion_feedback[telegram_id] = {
         "id": suggestion["id"],
         "user_id": user_row["id"],
         "options": response.options,
@@ -749,7 +838,8 @@ async def plan_food(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         len(response.options),
     )
     await update.effective_message.reply_text(
-        f"{message('plan_food_intro')}\n\n{format_meal_suggestions(response)}"
+        f"{message('plan_food_intro')}\n\n{format_meal_suggestions(response)}",
+        reply_markup=_make_suggestion_keyboard(),
     )
 
 
@@ -892,6 +982,7 @@ async def _handle_meal_review_text(
         telegram_file_id=pending.telegram_file_id,
         image_bytes=pending.image_bytes,
         mime_type=pending.mime_type,
+        edit_food_id=pending.edit_food_id,
     )
     logger.info(
         "Meal analysis revised | telegram_id=%s | calories=%s | source=%s | confidence=%.2f",
@@ -906,30 +997,69 @@ async def _handle_meal_review_text(
     )
 
 
-async def _handle_suggestion_feedback(
+async def _handle_suggestion_freeform_feedback(
     update: Update,
     services: Services,
     telegram_id: int,
     text: str,
 ) -> None:
-    suggestion = services.state.latest_suggestions[telegram_id]
-    selected = int(text) - 1 if text.isdigit() and 1 <= int(text) <= 3 else None
+    suggestion = services.state.pending_suggestion_feedback.pop(telegram_id, None)
+    if not suggestion:
+        return
     logger.info(
-        "Suggestion feedback received | telegram_id=%s | suggestion_id=%s | selected=%s | length=%s",
+        "Suggestion freeform feedback received | telegram_id=%s | suggestion_id=%s | length=%s",
         telegram_id,
         suggestion["id"],
-        selected,
         len(text),
     )
     services.repo.save_meal_suggestion_feedback(
         user_id=suggestion["user_id"],
         suggestion_id=suggestion["id"],
         feedback_text=text,
-        selected_option_index=selected,
+        selected_option_index=None,
     )
-    services.state.latest_suggestions.pop(telegram_id, None)
-    logger.info("Suggestion feedback saved | telegram_id=%s | suggestion_id=%s", telegram_id, suggestion["id"])
-    await update.effective_message.reply_text(message("suggestion_saved"))
+    logger.info("Suggestion feedback saved, regenerating | telegram_id=%s", telegram_id)
+    await _generate_and_send_suggestions(update.effective_message, services, telegram_id)
+
+
+async def _generate_and_send_suggestions(
+    msg: Any,
+    services: Services,
+    telegram_id: int,
+) -> None:
+    loaded = _load_profile_and_plan(services, telegram_id)
+    if not loaded:
+        await msg.reply_text(_missing_profile_or_plan_message(services, telegram_id))
+        return
+    user_row, profile, plan = loaded
+    tz = ZoneInfo(services.settings.app_timezone)
+    now = datetime.now(tz)
+    start = datetime.combine(now.date(), time.min, tzinfo=tz)
+    end = start + timedelta(days=1)
+    today_foods = services.repo.foods_between(user_row["id"], start.isoformat(), end.isoformat())
+    feedback = services.repo.recent_suggestion_feedback(user_row["id"])
+    recent_history = services.repo.recent_foods(user_row["id"], limit=20)
+    logger.info(
+        "Regenerating meal suggestions | telegram_id=%s | feedback_rows=%s",
+        telegram_id,
+        len(feedback),
+    )
+    response = await services.ai.suggest_meals(profile, plan, today_foods, feedback, now, recent_history)
+    suggestion = services.repo.save_meal_suggestion(
+        user_id=user_row["id"],
+        options=[option.model_dump(mode="json") for option in response.options],
+        context={"now": now.isoformat(), "today_food_count": len(today_foods), "regenerated": True},
+    )
+    services.state.pending_suggestion_feedback[telegram_id] = {
+        "id": suggestion["id"],
+        "user_id": user_row["id"],
+        "options": response.options,
+    }
+    logger.info("Suggestions regenerated | telegram_id=%s | suggestion_id=%s", telegram_id, suggestion["id"])
+    await msg.reply_text(
+        f"{message('plan_food_intro')}\n\n{format_meal_suggestions(response)}",
+        reply_markup=_make_suggestion_keyboard(),
+    )
 
 
 # ── Accept helpers (shared between callback and text paths) ──────────────────
@@ -987,6 +1117,7 @@ async def _process_text_meal(
     profile: Any,
     plan: Any,
     text: str,
+    identification: MealIdentification | None = None,
 ) -> None:
     await update.effective_message.reply_text(message("log_processing"))
     tz = ZoneInfo(services.settings.app_timezone)
@@ -1000,7 +1131,8 @@ async def _process_text_meal(
     )
     recent_meals = services.repo.recent_foods(user_row["id"], limit=3)
 
-    identification = await services.ai.identify_meal_from_text(text, profile, plan)
+    if identification is None:
+        identification = await services.ai.identify_meal_from_text(text, profile, plan)
     logger.info(
         "Text meal identified | telegram_id=%s | items=%s | search_terms=%s",
         telegram_id,
@@ -1162,13 +1294,59 @@ async def _process_meal_accept(
     if pending.edit_food_id:
         services.repo.update_food(pending.edit_food_id, analysis)
         services.state.pending_meals.pop(telegram_id, None)
+        services.state.last_meal_date[telegram_id] = date.today()
         logger.info("Meal updated | telegram_id=%s | food_id=%s", telegram_id, pending.edit_food_id)
         await msg.reply_text(message("meal_updated"))
     else:
         services.repo.insert_food_analysis(user_row["id"], analysis, pending.telegram_file_id)
         services.state.pending_meals.pop(telegram_id, None)
+        services.state.last_meal_date[telegram_id] = date.today()
         logger.info("Meal saved | telegram_id=%s | user_id=%s", telegram_id, user_row["id"])
         await msg.reply_text(message("meal_saved"))
+
+
+async def _do_edit_meal(
+    msg: Any,
+    services: Services,
+    telegram_id: int,
+    food: dict[str, Any],
+) -> None:
+    analysis = _food_analysis_from_row(food)
+    identification = MealIdentification(
+        visible_items=[FoodItemEstimate(name=food.get("name", "ארוחה"), confidence=float(food.get("confidence") or 0.5))],
+        search_terms=[food.get("name", "")],
+        notes="",
+    )
+    services.state.pending_meals[telegram_id] = PendingMeal(
+        identification=identification,
+        analysis=analysis,
+        open_food_facts_matches=[],
+        telegram_file_id=food.get("telegram_file_id") or "",
+        image_bytes=b"",
+        mime_type="",
+        edit_food_id=food["id"],
+    )
+    logger.info("Edit meal loaded | telegram_id=%s | food_id=%s", telegram_id, food["id"])
+    await msg.reply_text(
+        message("edit_meal_loaded").format(summary=format_food_analysis(analysis)),
+        reply_markup=_make_meal_keyboard(),
+    )
+
+
+async def _do_delete_confirm(
+    msg: Any,
+    services: Services,
+    telegram_id: int,
+    food: dict[str, Any],
+) -> None:
+    fv = (food.get("food_values") or [{}])[0]
+    calories = float(fv.get("calories") or 0)
+    services.state.pending_delete[telegram_id] = food["id"]
+    logger.info("Delete pending | telegram_id=%s | food_id=%s", telegram_id, food["id"])
+    await msg.reply_text(
+        message("delete_confirm_prompt").format(name=food.get("name", "ארוחה"), calories=calories),
+        reply_markup=_make_delete_keyboard(),
+    )
 
 
 async def _save_weight(
@@ -1244,6 +1422,38 @@ def _make_delete_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("❌ ביטול", callback_data="meal_delete_cancel"),
         ]
     ])
+
+
+def _make_suggestion_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("1️⃣ אפשרות 1", callback_data="suggestion_pick_0"),
+            InlineKeyboardButton("2️⃣ אפשרות 2", callback_data="suggestion_pick_1"),
+            InlineKeyboardButton("3️⃣ אפשרות 3", callback_data="suggestion_pick_2"),
+        ],
+        [
+            InlineKeyboardButton("✍️ משוב חופשי", callback_data="suggestion_feedback"),
+            InlineKeyboardButton("🔄 הצע שוב", callback_data="suggestion_regenerate"),
+            InlineKeyboardButton("✖️ סגור", callback_data="suggestion_dismiss"),
+        ],
+    ])
+
+
+_MEAL_ICONS = {"breakfast": "🌅", "lunch": "🍽️", "dinner": "🌙", "snack": "🍎"}
+
+
+def _make_meal_selection_keyboard(meals: list[dict], action_prefix: str) -> InlineKeyboardMarkup:
+    rows = []
+    for i, meal in enumerate(meals):
+        name = meal.get("name") or "ארוחה"
+        if len(name) > 20:
+            name = name[:18] + "…"
+        fv = (meal.get("food_values") or [{}])[0]
+        calories = int(float(fv.get("calories") or 0))
+        icon = _MEAL_ICONS.get(meal.get("meal_type") or "", "🍴")
+        label = f"{icon} {name} — {calories} קק״ל"
+        rows.append([InlineKeyboardButton(label, callback_data=f"{action_prefix}_{i}")])
+    return InlineKeyboardMarkup(rows)
 
 
 def _make_reset_keyboard() -> InlineKeyboardMarkup:
@@ -1322,8 +1532,8 @@ def _state_name(services: Services, telegram_id: int) -> str:
         return "pending_plan"
     if telegram_id in services.state.pending_meals:
         return "pending_meal"
-    if telegram_id in services.state.latest_suggestions:
-        return "latest_suggestion"
+    if telegram_id in services.state.pending_suggestion_feedback:
+        return "pending_suggestion_feedback"
     if telegram_id in services.state.pending_text_meal:
         return "pending_text_meal"
     if telegram_id in services.state.pending_photo_groups:
@@ -1352,6 +1562,15 @@ def _food_analysis_from_row(food: dict[str, Any]) -> FoodAnalysis:
         ai_notes=food.get("ai_notes") or "",
         user_remarks=food.get("user_remarks") or "",
     )
+
+
+def _short_day_label(date_str: str) -> str:
+    _WD = ["ב׳", "ג׳", "ד׳", "ה׳", "ו׳", "ש׳", "א׳"]
+    try:
+        d = date.fromisoformat(date_str)
+        return f"{_WD[d.weekday()]} {d.day:02d}/{d.month:02d}"
+    except (ValueError, AttributeError):
+        return date_str[:10]
 
 
 def _short_id(value: str | None) -> str:

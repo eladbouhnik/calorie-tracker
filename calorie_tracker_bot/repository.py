@@ -221,6 +221,20 @@ class SupabaseRepository:
         logger.info("Supabase last food result | user_id=%s | found=%s", user_id, bool(food))
         return food
 
+    def get_food_by_id(self, food_id: str) -> dict[str, Any] | None:
+        logger.info("Supabase get food by id | food_id=%s", food_id)
+        result = (
+            self.client.table("foods")
+            .select("*, food_values(*)")
+            .eq("id", food_id)
+            .limit(1)
+            .execute()
+        )
+        rows = _normalize_food_rows(result.data or [])
+        food = rows[0] if rows else None
+        logger.info("Supabase get food by id result | food_id=%s | found=%s", food_id, bool(food))
+        return food
+
     def delete_food(self, food_id: str) -> None:
         logger.info("Supabase delete food | food_id=%s", food_id)
         self.client.table("foods").delete().eq("id", food_id).execute()

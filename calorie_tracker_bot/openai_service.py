@@ -114,7 +114,7 @@ If a request would harm the user's goal or safety, reject it and explain why.
 Write all text fields in Hebrew.
 
 User profile:
-{profile.model_dump_json(indent=2)}
+{json.dumps(_profile_for_prompt(profile), ensure_ascii=False, indent=2)}
 
 Current plan:
 {current_plan.model_dump_json(indent=2)}
@@ -142,12 +142,18 @@ Requested changes:
             len(image_bytes),
         )
         data_url = _to_data_url(image_bytes, mime_type)
-        prompt = f"""Identify all visible food and drink items in the photo.
+        prompt = f"""Identify all visible food and drink items in the photo. Reason step-by-step before returning results.
+
+Step 1 — Identification: Name every visible food and drink item as specifically as possible (dish name, brand, cooking method).
+Step 2 — Portion estimation: For each item, estimate portion in grams using visual cues — plate/bowl size, utensil scale, standard serving conventions, food thickness and spread.
+Step 3 — Ingredients: List likely ingredients for each item (matters for allergens and macro accuracy).
+Step 4 — Confidence: Assign confidence per item based on visibility and ambiguity.
+Step 5 — Verify: Confirm no significant items were missed before finalizing.
 
 Return:
 - visible_items: each item with name, estimated portion in grams, likely ingredients, and confidence
 - search_terms: English names suitable for Open Food Facts (prefer common or branded names)
-- notes: any relevant observations (e.g. cooking method, unclear portion)
+- notes: any relevant observations (e.g. cooking method, hidden sauces, obscured items, uncertain portions)
 
 Do not estimate final nutrition here — that happens in the next step.
 
@@ -204,12 +210,14 @@ Plan restrictions: {plan.restrictions}
         today_foods: list[dict[str, Any]],
         recent_suggestion_feedback: list[dict[str, Any]],
         now: datetime,
+        recent_history: list[dict[str, Any]] | None = None,
     ) -> MealSuggestionResponse:
         logger.info(
-            "OpenAI suggest_meals requested | telegram_id=%s | today_foods=%s | feedback_rows=%s",
+            "OpenAI suggest_meals requested | telegram_id=%s | today_foods=%s | feedback_rows=%s | history_rows=%s",
             profile.telegram_id,
             len(today_foods),
             len(recent_suggestion_feedback),
+            len(recent_history or []),
         )
         today_calories = sum(
             float((fv.get("calories") or 0))
@@ -218,18 +226,24 @@ Plan restrictions: {plan.restrictions}
         )
         remaining = max(0, plan.daily_calories - today_calories)
 
+        history_rows = [
+            {"name": f.get("name"), "meal_type": f.get("meal_type"), "calories": _food_calories(f), "date": f.get("date")}
+            for f in (recent_history or [])
+        ]
+
         prompt = f"""Suggest exactly 3 meal options for right now.
 
 Rules:
 - Respect all allergies and dietary restrictions strictly.
 - Each option must be realistic, practical, and fit within remaining calories.
 - Incorporate feedback from previous suggestions.
-- Vary options (don't repeat the same meal types).
+- Use the user's meal history to understand their eating habits and preferences — suggest foods they actually eat.
+- Vary options (don't repeat the same meal types or today's meals).
 - Write all text fields (title, description, why_it_fits, notes) in Hebrew.
 - Keep title short (3-5 words) and description concise (1-2 sentences).
 
 Current time: {now.isoformat()}
-User: {profile.model_dump_json(indent=2)}
+User: {json.dumps(_profile_for_prompt(profile), ensure_ascii=False, indent=2)}
 Plan target: {plan.daily_calories} kcal/day | protein {plan.protein_g:.0f}g | carbs {plan.carbs_g:.0f}g | fat {plan.fat_g:.0f}g
 Restrictions: {plan.restrictions}
 
@@ -238,6 +252,9 @@ Remaining today: ~{remaining:.0f} kcal
 
 Meals eaten today:
 {json.dumps([{"name": f.get("name"), "meal_type": f.get("meal_type"), "calories": _food_calories(f)} for f in today_foods], ensure_ascii=False, indent=2)}
+
+Meal history (past 20 meals — reveals actual eating patterns and preferences):
+{json.dumps(history_rows, ensure_ascii=False, indent=2)}
 
 Previous suggestion feedback (use to avoid repeated choices and honour preferences):
 {json.dumps(recent_suggestion_feedback[-10:], ensure_ascii=False, indent=2)}
@@ -293,12 +310,19 @@ Plan restrictions: {plan.restrictions}
         if len(images) == 1:
             return await self.identify_meal(images[0][0], images[0][1], profile, plan)
         data_urls = [_to_data_url(img_bytes, mime) for img_bytes, mime in images]
-        prompt = f"""Identify all visible food and drink items across all {len(images)} photos. These photos are all part of the same meal.
+        prompt = f"""Identify all visible food and drink items across all {len(images)} photos. These photos are all part of the same meal. Reason step-by-step before returning results.
+
+Step 1 — Identification: For each photo, name every visible food and drink item as specifically as possible (dish name, brand, cooking method).
+Step 2 — Deduplication: Items appearing in multiple photos are the same physical item — count them once.
+Step 3 — Portion estimation: Estimate portion in grams using visual cues — plate/bowl size, utensil scale, standard serving conventions, food thickness and spread.
+Step 4 — Ingredients: List likely ingredients for each item (matters for allergens and macro accuracy).
+Step 5 — Confidence: Assign confidence per item based on visibility and ambiguity.
+Step 6 — Verify: Confirm all significant items across all photos are included before finalizing.
 
 Return:
 - visible_items: all items from all photos combined, each with name, estimated portion in grams, likely ingredients, and confidence
 - search_terms: English names suitable for Open Food Facts (prefer common or branded names)
-- notes: any relevant observations (e.g. cooking method, unclear portion)
+- notes: any relevant observations (e.g. cooking method, hidden sauces, obscured items, uncertain portions)
 
 Do not estimate final nutrition here — that happens in the next step.
 
@@ -374,8 +398,16 @@ Plan restrictions: {plan.restrictions}
 - "food_log": תיאור אוכל שהמשתמש אכל או רוצה לתעד (ארוחה, מנה, "אכלתי X", "היה לי X", כמות + מזון)
 - "chat": כל שאר — שאלה, ברכה, בקשת עזרה, שאלת תזונה, עידוד, בלבול
 
-עבור "food_log": reply = אישור קצר בעברית (כגון "יאללה, מנתח! 🍽️")
-עבור "chat": reply = תשובה מועילה, ספציפית, ממוקדת בעברית. הסתמך על ההיסטוריה אם יש כזו.
+עבור "food_log":
+- reply = אישור קצר בעברית (כגון "יאללה, מנתח! 🍽️")
+- food_identification: מלא את כל שדות הזיהוי
+  - visible_items: רשימת פריטי מזון — לכל פריט: name, estimated_portion_g (גרמים), likely_ingredients, confidence (0-1)
+  - search_terms: שמות באנגלית מתאימים ל-Open Food Facts (לדוגמה: "chicken breast", "white rice")
+  - notes: הערות רלוונטיות (כמות משוערת, אי-ודאות)
+
+עבור "chat":
+- reply = תשובה מועילה, ספציפית, ממוקדת בעברית. הסתמך על ההיסטוריה אם יש כזו.
+- food_identification = null
 
 הודעת המשתמש: "{text}"
 """
@@ -541,7 +573,18 @@ def _analyze_meal_prompt(
         names = [f.get("name", "?") for f in recent_meals[:3]]
         recent_context = f"\nRecent meals (for context, avoid duplicate logging): {', '.join(names)}"
 
-    return f"""Compute the final nutrition analysis for this meal.
+    correction_block = ""
+    if user_remarks:
+        correction_block = f"""⚠️ USER CORRECTION — READ THIS FIRST ⚠️
+The user explicitly corrected this meal after seeing the initial analysis.
+Correction: "{user_remarks}"
+→ Apply this correction precisely. Override any conflicting part of the original identification below.
+→ If the user states a different food name, portion size, or quantity — use their version, not the original.
+→ Do NOT anchor to the original identification for anything the correction addresses.
+
+"""
+
+    return f"""{correction_block}Compute the final nutrition analysis for this meal.
 
 Use Open Food Facts data when available and relevant. Fall back to AI estimate when not.
 If both sources used, set source to mixed. Classify kosher_type as meat, dairy, pareve, or unknown.
@@ -557,18 +600,31 @@ Current time: {now_str}
 {today_context}
 {recent_context}
 
-User: {profile.model_dump_json(indent=2)}
+User: {json.dumps(_profile_for_prompt(profile), ensure_ascii=False, indent=2)}
 Plan: daily {plan.daily_calories} kcal | protein {plan.protein_g:.0f}g | carbs {plan.carbs_g:.0f}g | fat {plan.fat_g:.0f}g
 Restrictions: {plan.restrictions}
 
-Image identification:
+Original meal identification{' (may be partially wrong — apply user correction above)' if user_remarks else ''}:
 {identification.model_dump_json(indent=2)}
 
 Open Food Facts matches:
 {json.dumps([m.model_dump() for m in open_food_facts_matches], ensure_ascii=False, indent=2)}
-
-User correction/remarks: {user_remarks or 'none'}
 """
+
+
+def _profile_for_prompt(profile: UserProfile) -> dict[str, Any]:
+    return {
+        "name": profile.name,
+        "age": profile.age,
+        "sex": profile.sex.value,
+        "height_cm": profile.height_cm,
+        "weight_kg": profile.weight_kg,
+        "goal_type": profile.goal_type.value,
+        "goal_rate_kg_per_week": profile.goal_rate_kg_per_week,
+        "goal": profile.goal,
+        "trainings_per_week": profile.trainings_per_week,
+        "preferences": profile.preferences,
+    }
 
 
 def _food_calories(food: dict[str, Any]) -> float:

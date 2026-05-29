@@ -11,6 +11,8 @@ from .nutrition import extract_nutrition_per_100g
 
 logger = logging.getLogger(__name__)
 
+_CACHE_MISS = object()
+
 
 class OpenFoodFactsClient:
     def __init__(
@@ -18,12 +20,25 @@ class OpenFoodFactsClient:
         user_agent: str,
         base_url: str = "https://world.openfoodfacts.org",
         timeout_seconds: float = 12,
+        cache_ttl_seconds: float = 6 * 3600,
+        cache_max_size: int = 256,
     ) -> None:
         self.user_agent = user_agent
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
+        self._cache: dict[str, tuple[OpenFoodFactsMatch | None, float]] = {}
+        self._cache_ttl = cache_ttl_seconds
+        self._cache_max = cache_max_size
 
     async def search_best_match(self, query: str) -> OpenFoodFactsMatch | None:
+        key = query.strip().lower()
+        cached = self._cache.get(key, _CACHE_MISS)
+        if cached is not _CACHE_MISS:
+            result, ts = cached  # type: ignore[misc]
+            if time.time() - ts < self._cache_ttl:
+                logger.debug("Open Food Facts cache hit | query=%r", key)
+                return result
+
         matches = await self.search(query, page_size=5)
         best = matches[0] if matches else None
         if best:
@@ -35,6 +50,10 @@ class OpenFoodFactsClient:
             )
         else:
             logger.info("Open Food Facts no match | query=%r", query)
+
+        if len(self._cache) >= self._cache_max:
+            self._cache.pop(next(iter(self._cache)))
+        self._cache[key] = (best, time.time())
         return best
 
     async def search(self, query: str, page_size: int = 5) -> list[OpenFoodFactsMatch]:

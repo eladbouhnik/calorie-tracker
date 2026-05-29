@@ -10,3 +10,6 @@ build/
 *.egg-info/
 .pytest_cache/
 .fly/
+*.key
+*.key.pub
+fly.tar.gz

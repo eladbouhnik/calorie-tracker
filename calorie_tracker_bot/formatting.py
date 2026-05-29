@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from .domain import DietPlan, FoodAnalysis, MealSuggestionResponse
 
@@ -35,15 +36,13 @@ def format_plan(plan: DietPlan) -> str:
 def format_food_analysis(analysis: FoodAnalysis) -> str:
     kosher = _KOSHER_TYPE_HE.get(analysis.kosher_type.value, "")
     name_line = f"{analysis.name}  |  {kosher}" if kosher else analysis.name
-    serving = analysis.serving_description or "מנה משוערת מתמונה"
+    serving = analysis.serving_description or "מנה משוערת"
 
-    admin_parts = [
-        analysis.nutrition_source.value,
-        f"ביטחון: {analysis.confidence:.0%}",
-    ]
+    confidence_icon = "🟢" if analysis.confidence >= 0.8 else "🟡" if analysis.confidence >= 0.6 else "🔴"
+    info_parts = [f"{confidence_icon} {analysis.confidence:.0%}"]
     if analysis.ai_notes:
-        admin_parts.append(analysis.ai_notes)
-    admin_line = "🔧 מנהל: " + "  |  ".join(admin_parts)
+        info_parts.append(analysis.ai_notes)
+    admin_line = "  |  ".join(info_parts)
 
     lines = [
         name_line,
@@ -88,7 +87,6 @@ def format_meal_suggestions(response: MealSuggestionResponse) -> str:
     if response.notes:
         lines.append(response.notes)
         lines.append("")
-    lines.append("ענה 1, 2 או 3 לשמירת משוב, או תאר מה לשנות.")
     return "\n".join(lines).strip()
 
 
@@ -96,6 +94,7 @@ def format_today_summary(
     totals: dict[str, Any],
     plan: DietPlan,
     meals: list[dict[str, Any]],
+    now: datetime | None = None,
 ) -> str:
     eaten = totals.get("calories", 0)
     target = plan.daily_calories
@@ -106,9 +105,72 @@ def format_today_summary(
     protein_eaten = totals.get("protein_g", 0)
     carbs_eaten = totals.get("carbs_g", 0)
     fat_eaten = totals.get("fat_g", 0)
+    fiber_eaten = totals.get("fiber_g", 0)
+    sugar_eaten = totals.get("sugar_g", 0)
+    sodium_eaten = totals.get("sodium_mg", 0)
 
     lines = [
         "היום",
+        "",
+        f"קלוריות: {eaten:,.0f} / {target:,} קק״ל",
+        f"{bar} {pct:.0%}",
+        f"נותר: {remaining:,.0f} קק״ל",
+    ]
+
+    if now is not None:
+        hour_frac = now.hour + now.minute / 60
+        if 7 <= hour_frac <= 22:
+            expected = target * max(0.0, min(1.0, (hour_frac - 7) / 15))
+            if expected > 0:
+                ratio = eaten / expected
+                if ratio < 0.85:
+                    lines.append("⚠️ מאחור")
+                elif ratio > 1.15:
+                    lines.append("🔥 מעל הקצב")
+                else:
+                    lines.append("✅ בקצב טוב")
+
+    lines.extend([
+        "",
+        f"חלבון:     {protein_eaten:.0f}g / {plan.protein_g:.0f}g  {_progress_bar(protein_eaten / plan.protein_g if plan.protein_g else 0, width=10)}",
+        f"פחמימות:  {carbs_eaten:.0f}g / {plan.carbs_g:.0f}g  {_progress_bar(carbs_eaten / plan.carbs_g if plan.carbs_g else 0, width=10)}",
+        f"שומן:      {fat_eaten:.0f}g / {plan.fat_g:.0f}g  {_progress_bar(fat_eaten / plan.fat_g if plan.fat_g else 0, width=10)}",
+        f"סיבים: {fiber_eaten:.0f}g  |  סוכר: {sugar_eaten:.0f}g  |  נתרן: {sodium_eaten:.0f}mg",
+        "",
+    ])
+
+    tz = now.tzinfo if now is not None else None
+    if meals:
+        lines.append(f"ארוחות ({len(meals)}):")
+        lines.extend(_format_meals_detail(meals, tz))
+    else:
+        lines.append("אין ארוחות מתועדות עדיין.")
+
+    return "\n".join(lines)
+
+
+def format_day_detail(
+    date_label: str,
+    totals: dict[str, Any],
+    plan: DietPlan,
+    meals: list[dict[str, Any]],
+    tz: ZoneInfo | None = None,
+) -> str:
+    eaten = totals.get("calories", 0)
+    target = plan.daily_calories
+    pct = min(1.0, eaten / target) if target else 0
+    remaining = max(0, target - eaten)
+    bar = _progress_bar(pct, width=16)
+
+    protein_eaten = totals.get("protein_g", 0)
+    carbs_eaten = totals.get("carbs_g", 0)
+    fat_eaten = totals.get("fat_g", 0)
+    fiber_eaten = totals.get("fiber_g", 0)
+    sugar_eaten = totals.get("sugar_g", 0)
+    sodium_eaten = totals.get("sodium_mg", 0)
+
+    lines = [
+        date_label,
         "",
         f"קלוריות: {eaten:,.0f} / {target:,} קק״ל",
         f"{bar} {pct:.0%}",
@@ -117,17 +179,15 @@ def format_today_summary(
         f"חלבון:     {protein_eaten:.0f}g / {plan.protein_g:.0f}g  {_progress_bar(protein_eaten / plan.protein_g if plan.protein_g else 0, width=10)}",
         f"פחמימות:  {carbs_eaten:.0f}g / {plan.carbs_g:.0f}g  {_progress_bar(carbs_eaten / plan.carbs_g if plan.carbs_g else 0, width=10)}",
         f"שומן:      {fat_eaten:.0f}g / {plan.fat_g:.0f}g  {_progress_bar(fat_eaten / plan.fat_g if plan.fat_g else 0, width=10)}",
+        f"סיבים: {fiber_eaten:.0f}g  |  סוכר: {sugar_eaten:.0f}g  |  נתרן: {sodium_eaten:.0f}mg",
         "",
     ]
 
     if meals:
         lines.append(f"ארוחות ({len(meals)}):")
-        for meal in meals:
-            cal = _food_calories(meal)
-            meal_label = _MEAL_TYPE_HE.get(meal.get("meal_type", "unknown"), "ארוחה")
-            lines.append(f"  {meal_label} — {meal.get('name', '?')} ({cal:.0f} קק״ל)")
+        lines.extend(_format_meals_detail(meals, tz))
     else:
-        lines.append("אין ארוחות מתועדות עדיין.")
+        lines.append("אין ארוחות מתועדות.")
 
     return "\n".join(lines)
 
@@ -219,6 +279,36 @@ def format_timedelta(value: timedelta | None) -> str:
     total_minutes = int(value.total_seconds() // 60)
     hours, minutes = divmod(max(0, total_minutes), 60)
     return f"{hours}ש׳ {minutes}ד׳"
+
+
+def _meal_time_str(food: dict[str, Any], tz: Any) -> str:
+    raw = food.get("date", "")
+    if not raw or tz is None:
+        return ""
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(tz)
+        return dt.strftime("%H:%M")
+    except (ValueError, AttributeError):
+        return ""
+
+
+def _meal_macros(food: dict[str, Any]) -> tuple[float, float, float]:
+    for fv in (food.get("food_values") or []):
+        return float(fv.get("protein_g") or 0), float(fv.get("carbs_g") or 0), float(fv.get("fat_g") or 0)
+    return 0.0, 0.0, 0.0
+
+
+def _format_meals_detail(meals: list[dict[str, Any]], tz: Any) -> list[str]:
+    lines = []
+    for meal in meals:
+        cal = _food_calories(meal)
+        meal_label = _MEAL_TYPE_HE.get(meal.get("meal_type", "unknown"), "ארוחה")
+        time_str = _meal_time_str(meal, tz)
+        protein, carbs, fat = _meal_macros(meal)
+        prefix = f"⏰ {time_str}  " if time_str else "  "
+        lines.append(f"{prefix}{meal_label} — {meal.get('name', '?')} ({cal:.0f} קק״ל)")
+        lines.append(f"   💪 {protein:.0f}g חלבון  🍚 {carbs:.0f}g פחמ׳  🥑 {fat:.0f}g שומן")
+    return lines
 
 
 def _progress_bar(fraction: float, width: int = 12) -> str:

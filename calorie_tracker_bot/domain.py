@@ -192,3 +192,4 @@ class MealSuggestionResponse(BaseModel):
 class FreeTextIntent(BaseModel):
     intent: Literal["food_log", "chat"]
     reply: str
+    food_identification: MealIdentification | None = None
