@@ -37,3 +37,4 @@ class RuntimeState:
     pending_edit_list: dict[int, list[str]] = field(default_factory=dict)
     pending_delete_list: dict[int, list[str]] = field(default_factory=dict)
     last_meal_date: dict[int, date] = field(default_factory=dict)
+    admin_view_target: dict[int, int] = field(default_factory=dict)

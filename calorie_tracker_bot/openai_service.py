@@ -290,7 +290,7 @@ User preferences to consider: {profile.preferences}
 Plan restrictions: {plan.restrictions}
 """
         return await self._json_response(
-            model=self.high_accuracy_model,
+            model=self.model,
             prompt=prompt,
             output_model=MealIdentification,
             schema_name="meal_identification",
@@ -373,20 +373,7 @@ Plan restrictions: {plan.restrictions}
 - דבר בעברית טבעית, ישירה, חמה אבל לא מתחנפת
 - תן תשובות קצרות וממוקדות (2-4 משפטים בד״כ)
 - כשיש שאלה ספציפית — ענה עליה ישירות עם עצה מעשית
-- כשרלוונטי — ציין את פקודת הבוט שעוזרת לנושא
-
-## פקודות הבוט הזמינות (ציין כשרלוונטי):
-/today — סיכום קלוריות ומאקרואים של היום
-/week — סיכום שבועי
-/stats — סטטיסטיקות כל הזמנים
-/log — תיעוד ארוחה בטקסט
-/plan_food — הצעות ארוחה מותאמות אישית
-/weight — רישום משקל
-/edit — עריכת הארוחה האחרונה
-/delete — מחיקת הארוחה האחרונה
-/reset — יצירת תוכנית תזונה חדשה
-/help — כל הפקודות
-📸 שליחת תמונה — ניתוח ארוחה מתמונה
+- כשרלוונטי — ציין פקודת בוט רלוונטית (/today, /log, /plan_food, /weight, /edit, /stats)
 
 ## פרטי המשתמש
 שם: {profile.name} | מטרה: {goal_label}
@@ -412,7 +399,7 @@ Plan restrictions: {plan.restrictions}
 הודעת המשתמש: "{text}"
 """
         return await self._json_response(
-            model=self.high_accuracy_model,
+            model=self.model,
             prompt=prompt,
             output_model=FreeTextIntent,
             schema_name="free_text_intent",
@@ -608,7 +595,7 @@ Original meal identification{' (may be partially wrong — apply user correction
 {identification.model_dump_json(indent=2)}
 
 Open Food Facts matches:
-{json.dumps([m.model_dump() for m in open_food_facts_matches], ensure_ascii=False, indent=2)}
+{json.dumps([{"query": m.query, "product_name": m.product_name, "confidence": m.confidence, "nutrition_per_100g": m.nutrition_per_100g, "allergens": m.allergens} for m in open_food_facts_matches], ensure_ascii=False, indent=2)}
 """
 
 

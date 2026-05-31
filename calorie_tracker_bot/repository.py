@@ -443,6 +443,19 @@ class SupabaseRepository:
             for row in rows
         ]
 
+    def list_users(self, limit: int = 50) -> list[dict[str, Any]]:
+        logger.info("Supabase list users | limit=%s", limit)
+        result = (
+            self.client.table("users")
+            .select("id,telegram_id,name")
+            .order("name")
+            .limit(limit)
+            .execute()
+        )
+        rows = result.data or []
+        logger.info("Supabase list users result | count=%s", len(rows))
+        return rows
+
     # ── Weight tracking ─────────────────────────────────────────────────────
 
     def log_weight(self, user_id: str, weight_kg: float, notes: str = "") -> dict[str, Any]:

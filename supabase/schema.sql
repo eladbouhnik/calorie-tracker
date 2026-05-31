@@ -21,9 +21,12 @@ create table if not exists users (
   abs_workout boolean not null default false,
   preferences jsonb not null default '[]'::jsonb,
   description text not null default '',
+  is_admin boolean not null default false,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+alter table users add column if not exists is_admin boolean not null default false;
 
 create table if not exists plans (
   id uuid primary key default gen_random_uuid(),

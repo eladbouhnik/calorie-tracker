@@ -118,6 +118,15 @@ MESSAGES: dict[str, str] = {
     "meal_date_picker_prompt": "בחר תאריך לרישום הארוחה:",
     "password_prompt": "🔒 הבוט הזה פרטי. הכנס סיסמא כדי להמשיך:",
     "password_wrong": "❌ סיסמא שגויה. נסה שוב:",
+    "admin_only": "⛔ פקודה זו זמינה למנהלים בלבד.",
+    "admin_menu_title": "👑 מצב מנהל — בחר משתמש לצפייה:",
+    "admin_no_users": "אין משתמשים רשומים.",
+    "admin_now_viewing": "👁️ עכשיו צופה בנתונים של: {name}\nהשתמש ב-/today /week /stats /questions. לחזרה — /exit_view.",
+    "admin_view_exited": "↩️ יצאת ממצב צפייה. הנתונים חזרו לחשבון שלך.",
+    "admin_not_viewing": "אינך במצב צפייה כרגע.",
+    "admin_viewing_banner": "👁️ צופה כ: {name}\n\n",
+    "questions_header": "💬 שיחות אחרונות של {name}:\n\n",
+    "questions_none": "אין שיחות שמורות עבור {name} (היסטוריית שיחה נשמרת בזיכרון בלבד ומתאפסת באתחול).",
 }
 
 

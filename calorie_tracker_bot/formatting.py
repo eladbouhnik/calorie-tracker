@@ -305,9 +305,9 @@ def _format_meals_detail(meals: list[dict[str, Any]], tz: Any) -> list[str]:
         meal_label = _MEAL_TYPE_HE.get(meal.get("meal_type", "unknown"), "ארוחה")
         time_str = _meal_time_str(meal, tz)
         protein, carbs, fat = _meal_macros(meal)
-        prefix = f"⏰ {time_str}  " if time_str else "  "
+        prefix = f"{time_str}  " if time_str else "  "
         lines.append(f"{prefix}{meal_label} — {meal.get('name', '?')} ({cal:.0f} קק״ל)")
-        lines.append(f"   💪 {protein:.0f}g חלבון  🍚 {carbs:.0f}g פחמ׳  🥑 {fat:.0f}g שומן")
+        lines.append(f"   {protein:.0f}g חלבון  |  {carbs:.0f}g פחמ׳  |  {fat:.0f}g שומן")
     return lines
 
 

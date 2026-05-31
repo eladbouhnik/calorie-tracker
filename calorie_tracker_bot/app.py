@@ -124,6 +124,9 @@ def main() -> None:
     application.add_handler(CommandHandler("edit", edit_command))
     application.add_handler(CommandHandler("delete", delete_command))
     application.add_handler(CommandHandler(["reset", "reset_plan"], reset_plan_command))
+    application.add_handler(CommandHandler("admin", admin_command))
+    application.add_handler(CommandHandler("questions", questions_command))
+    application.add_handler(CommandHandler("exit_view", exit_view_command))
     application.add_handler(CommandHandler("test_reminders", test_reminders_command))
     application.add_handler(CallbackQueryHandler(handle_callback))
     application.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, handle_photo))
@@ -215,11 +218,13 @@ async def today_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     services = _services(context)
     telegram_id = _telegram_id(update)
     logger.info("Command /today received | telegram_id=%s", telegram_id)
-    loaded = _load_profile_and_plan(services, telegram_id)
+    target_id = _resolve_target_id(services, telegram_id)
+    loaded = _load_profile_and_plan(services, target_id)
     if not loaded:
-        await update.effective_message.reply_text(_missing_profile_or_plan_message(services, telegram_id))
+        await update.effective_message.reply_text(_missing_profile_or_plan_message(services, target_id))
         return
     user_row, profile, plan = loaded
+    banner = _view_banner(services, telegram_id, target_id, user_row)
     tz = ZoneInfo(services.settings.app_timezone)
     now = datetime.now(tz)
     start_of_day = datetime(now.year, now.month, now.day, tzinfo=tz)
@@ -235,47 +240,51 @@ async def today_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         end_of_day.isoformat(),
     )
     if not meals:
-        await update.effective_message.reply_text(message("today_no_meals"))
+        await update.effective_message.reply_text(banner + message("today_no_meals"))
         return
-    await update.effective_message.reply_text(format_today_summary(totals, plan, meals, now=now))
+    await update.effective_message.reply_text(banner + format_today_summary(totals, plan, meals, now=now))
 
 
 async def week_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = _services(context)
     telegram_id = _telegram_id(update)
     logger.info("Command /week received | telegram_id=%s", telegram_id)
-    loaded = _load_profile_and_plan(services, telegram_id)
+    target_id = _resolve_target_id(services, telegram_id)
+    loaded = _load_profile_and_plan(services, target_id)
     if not loaded:
-        await update.effective_message.reply_text(_missing_profile_or_plan_message(services, telegram_id))
+        await update.effective_message.reply_text(_missing_profile_or_plan_message(services, target_id))
         return
     user_row, profile, plan = loaded
+    banner = _view_banner(services, telegram_id, target_id, user_row)
     weekly = services.repo.weekly_summary(user_row["id"], services.settings.app_timezone)
     has_any = any(d.get("meals", 0) > 0 for d in weekly)
     if not has_any:
-        await update.effective_message.reply_text(message("week_no_data"))
+        await update.effective_message.reply_text(banner + message("week_no_data"))
         return
     day_buttons = [
         InlineKeyboardButton(_short_day_label(d["date"]), callback_data=f"stats_day_{d['date']}")
         for d in weekly if d.get("meals", 0) > 0
     ]
     reply_markup = InlineKeyboardMarkup([day_buttons[i:i+4] for i in range(0, len(day_buttons), 4)]) if day_buttons else None
-    await update.effective_message.reply_text(format_week_summary(weekly, plan), reply_markup=reply_markup)
+    await update.effective_message.reply_text(banner + format_week_summary(weekly, plan), reply_markup=reply_markup)
 
 
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = _services(context)
     telegram_id = _telegram_id(update)
     logger.info("Command /stats received | telegram_id=%s", telegram_id)
-    loaded = _load_profile_and_plan(services, telegram_id)
+    target_id = _resolve_target_id(services, telegram_id)
+    loaded = _load_profile_and_plan(services, target_id)
     if not loaded:
-        await update.effective_message.reply_text(_missing_profile_or_plan_message(services, telegram_id))
+        await update.effective_message.reply_text(_missing_profile_or_plan_message(services, target_id))
         return
     user_row, profile, plan = loaded
+    banner = _view_banner(services, telegram_id, target_id, user_row)
     stats = services.repo.all_time_stats(user_row["id"], services.settings.app_timezone)
     if not stats.get("has_data"):
-        await update.effective_message.reply_text(message("stats_no_data"))
+        await update.effective_message.reply_text(banner + message("stats_no_data"))
         return
-    await update.effective_message.reply_text(format_all_time_stats(stats, plan))
+    await update.effective_message.reply_text(banner + format_all_time_stats(stats, plan))
 
 
 async def weight_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -397,6 +406,57 @@ async def reset_plan_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await update.effective_message.reply_text(
         message("reset_plan_warning"),
         reply_markup=_make_reset_keyboard(),
+    )
+
+
+async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    services = _services(context)
+    telegram_id = _telegram_id(update)
+    logger.info("Command /admin received | telegram_id=%s", telegram_id)
+    if not _is_admin(services, telegram_id):
+        logger.info("/admin rejected — not admin | telegram_id=%s", telegram_id)
+        await update.effective_message.reply_text(message("admin_only"))
+        return
+    users = services.repo.list_users()
+    if not users:
+        await update.effective_message.reply_text(message("admin_no_users"))
+        return
+    await update.effective_message.reply_text(
+        message("admin_menu_title"),
+        reply_markup=_make_admin_keyboard(users),
+    )
+
+
+async def questions_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    services = _services(context)
+    telegram_id = _telegram_id(update)
+    logger.info("Command /questions received | telegram_id=%s", telegram_id)
+    if not _is_admin(services, telegram_id):
+        await update.effective_message.reply_text(message("admin_only"))
+        return
+    target_id = _resolve_target_id(services, telegram_id)
+    target_row = services.repo.get_user_by_telegram_id(target_id)
+    name = (target_row or {}).get("name") or str(target_id)
+    history = services.state.chat_histories.get(target_id, [])
+    if not history:
+        await update.effective_message.reply_text(message("questions_none").format(name=name))
+        return
+    lines = []
+    for turn in history:
+        role = "👤" if turn.get("role") == "user" else "🤖"
+        lines.append(f"{role} {turn.get('content', '')}")
+    await update.effective_message.reply_text(
+        message("questions_header").format(name=name) + "\n".join(lines)
+    )
+
+
+async def exit_view_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    services = _services(context)
+    telegram_id = _telegram_id(update)
+    logger.info("Command /exit_view received | telegram_id=%s", telegram_id)
+    existed = services.state.admin_view_target.pop(telegram_id, None) is not None
+    await update.effective_message.reply_text(
+        message("admin_view_exited") if existed else message("admin_not_viewing")
     )
 
 
@@ -552,11 +612,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     elif data.startswith("stats_day_"):
         date_str = data[len("stats_day_"):]
-        loaded = _load_profile_and_plan(services, telegram_id)
+        target_id = _resolve_target_id(services, telegram_id)
+        loaded = _load_profile_and_plan(services, target_id)
         if not loaded:
-            await query.message.reply_text(_missing_profile_or_plan_message(services, telegram_id))
+            await query.message.reply_text(_missing_profile_or_plan_message(services, target_id))
             return
         user_row, profile, plan = loaded
+        banner = _view_banner(services, telegram_id, target_id, user_row)
         tz = ZoneInfo(services.settings.app_timezone)
         target_date = date.fromisoformat(date_str)
         day_start = datetime(target_date.year, target_date.month, target_date.day, tzinfo=tz)
@@ -564,7 +626,31 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         totals = services.repo.daily_macro_totals(user_row["id"], day_start.isoformat(), day_end.isoformat())
         meals = services.repo.foods_between(user_row["id"], day_start.isoformat(), day_end.isoformat())
         label = _short_day_label(date_str)
-        await query.message.reply_text(format_day_detail(label, totals, plan, meals, tz=tz))
+        await query.message.reply_text(banner + format_day_detail(label, totals, plan, meals, tz=tz))
+
+    elif data.startswith("admin_pick_"):
+        await _dismiss_keyboard(query)
+        if not _is_admin(services, telegram_id):
+            await query.message.reply_text(message("admin_only"))
+            return
+        target_id = int(data[len("admin_pick_"):])
+        target_row = services.repo.get_user_by_telegram_id(target_id)
+        if not target_row:
+            await query.message.reply_text(message("admin_no_users"))
+            return
+        services.state.admin_view_target[telegram_id] = target_id
+        logger.info("Admin view target set | admin=%s | target=%s", telegram_id, target_id)
+        await query.message.reply_text(
+            message("admin_now_viewing").format(name=target_row.get("name") or str(target_id))
+        )
+
+    elif data == "admin_exit":
+        await _dismiss_keyboard(query)
+        existed = services.state.admin_view_target.pop(telegram_id, None) is not None
+        logger.info("Admin view exited via button | admin=%s | was_viewing=%s", telegram_id, existed)
+        await query.message.reply_text(
+            message("admin_view_exited") if existed else message("admin_not_viewing")
+        )
 
     elif data.startswith("edit_sel_"):
         await _dismiss_keyboard(query)
@@ -787,8 +873,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         chat_history = services.state.chat_histories.setdefault(telegram_id, [])
         chat_history.append({"role": "user", "content": text})
         chat_history.append({"role": "assistant", "content": intent.reply})
-        if len(chat_history) > 20:
-            services.state.chat_histories[telegram_id] = chat_history[-20:]
+        if len(chat_history) > 6:
+            services.state.chat_histories[telegram_id] = chat_history[-6:]
         await update.effective_message.reply_text(intent.reply)
 
 
@@ -1456,6 +1542,18 @@ def _make_meal_selection_keyboard(meals: list[dict], action_prefix: str) -> Inli
     return InlineKeyboardMarkup(rows)
 
 
+def _make_admin_keyboard(users: list[dict[str, Any]]) -> InlineKeyboardMarkup:
+    rows = []
+    for user in users:
+        name = user.get("name") or "משתמש"
+        if len(name) > 24:
+            name = name[:22] + "…"
+        tg_id = user.get("telegram_id")
+        rows.append([InlineKeyboardButton(f"👤 {name} ({tg_id})", callback_data=f"admin_pick_{tg_id}")])
+    rows.append([InlineKeyboardButton("↩️ צא ממצב צפייה", callback_data="admin_exit")])
+    return InlineKeyboardMarkup(rows)
+
+
 def _make_reset_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
@@ -1620,6 +1718,22 @@ def _photo_file_id(update: Update) -> str:
 
 def _is_accept(text: str) -> bool:
     return text.strip().lower() in {"accept", "approve", "yes", "ok", "save", "אישור", "כן", "שמור"}
+
+
+def _resolve_target_id(services: Services, telegram_id: int) -> int:
+    """Return impersonated target id if admin is viewing another user, else self."""
+    return services.state.admin_view_target.get(telegram_id, telegram_id)
+
+
+def _view_banner(services: Services, telegram_id: int, target_id: int, user_row: dict[str, Any]) -> str:
+    if target_id == telegram_id:
+        return ""
+    return message("admin_viewing_banner").format(name=user_row.get("name") or str(target_id))
+
+
+def _is_admin(services: Services, telegram_id: int) -> bool:
+    row = services.repo.get_user_by_telegram_id(telegram_id)
+    return bool(row and row.get("is_admin"))
 
 
 def _telegram_id(update: Update) -> int:
