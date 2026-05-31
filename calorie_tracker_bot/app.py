@@ -1547,7 +1547,7 @@ def _food_analysis_from_row(food: dict[str, Any]) -> FoodAnalysis:
         name=food.get("name") or "ארוחה",
         meal_type=food.get("meal_type") or "unknown",
         kosher_type=food.get("food_type") or "unknown",
-        consumed_at=None,
+        consumed_at=datetime.fromisoformat(food["date"]) if food.get("date") else None,
         calories=float(fv.get("calories") or 0),
         protein_g=float(fv.get("protein_g") or 0),
         carbs_g=float(fv.get("carbs_g") or 0),

@@ -244,6 +244,7 @@ class SupabaseRepository:
         logger.info("Supabase update food | food_id=%s | calories=%s", food_id, analysis.calories)
         food_payload = {
             "name": analysis.name,
+            "date": (analysis.consumed_at or datetime.utcnow()).isoformat(),
             "meal_type": analysis.meal_type,
             "food_type": analysis.kosher_type.value,
             "serving_description": analysis.serving_description,
