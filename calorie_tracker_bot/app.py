@@ -570,9 +570,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     elif data == "abs_later":
         await _dismiss_keyboard(query)
-        services.reminders.schedule_abs_later(telegram_id, delay_minutes=45)
-        logger.info("Abs later requested | telegram_id=%s", telegram_id)
-        await query.message.reply_text("⏰ בסדר, אזכיר לך בעוד 45 דקות 👍")
+        logger.info("Abs later requested — waiting for next scheduled reminder | telegram_id=%s", telegram_id)
+        await query.message.reply_text("⏰ בסדר, אזכיר לך בתזכורת הבאה 👍")
 
     elif data in ("suggestion_pick_0", "suggestion_pick_1", "suggestion_pick_2"):
         await _dismiss_keyboard(query)

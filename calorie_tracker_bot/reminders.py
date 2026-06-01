@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import random
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 from zoneinfo import ZoneInfo
 
@@ -198,23 +198,6 @@ class ReminderScheduler:
                 replace_existing=True,
             )
         logger.info("Reminder jobs scheduled | telegram_id=%s | count=%s", telegram_id, len(templates))
-
-    def schedule_abs_later(self, telegram_id: int, delay_minutes: int = 45) -> None:
-        run_at = datetime.now(self.timezone) + timedelta(minutes=delay_minutes)
-        if telegram_id == _GIRLFRIEND_ID:
-            variations = _GIRLFRIEND_ABS_VARIATIONS.get("abs_later", [])
-            text = random.choice(variations) if variations else "🔥 עדן — עכשיו הזמן!"
-        else:
-            text = "🔥 בסדר — הגיע הזמן לסט בטן קצר!"
-        self.scheduler.add_job(
-            self._deliver,
-            trigger="date",
-            run_date=run_at,
-            args=[telegram_id, text, "abs_later"],
-            id=f"{telegram_id}:abs_later",
-            replace_existing=True,
-        )
-        logger.info("Abs later job scheduled | telegram_id=%s | delay_minutes=%s", telegram_id, delay_minutes)
 
     def clear_user(self, telegram_id: int) -> None:
         prefix = f"{telegram_id}:"
