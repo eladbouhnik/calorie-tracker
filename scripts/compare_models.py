@@ -3,7 +3,7 @@
 Run on the server, from the repo folder, with the bot's .env:
 
     ~/venv/bin/python scripts/compare_models.py --limit 20
-    ~/venv/bin/python scripts/compare_models.py --models gpt-5.4-mini,gpt-5.4-nano --limit 15
+    ~/venv/bin/python scripts/compare_models.py --models gpt-6.1-terra,gpt-6-luna --limit 15
 
 For each recent photo meal it downloads the photo from Telegram, runs one vision
 call + the database calorie math, and compares with the calories you confirmed.
@@ -43,11 +43,18 @@ def recent_photo_meals(repo: SupabaseRepository, limit: int) -> list[dict]:
 async def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=15)
-    parser.add_argument("--models", default="", help="comma-separated vision models (default: OPENAI_VISION_MODEL)")
+    parser.add_argument(
+        "--models",
+        default="gpt-6.1-terra,gpt-6-luna",
+        help="comma-separated vision models to compare on your logged meals",
+    )
     args = parser.parse_args()
 
     settings = Settings.from_env()
     models = [m.strip() for m in args.models.split(",") if m.strip()] or [settings.openai_vision_model]
+    # Rough cost per photo from token usage, standard tier (OpenAI pricing page, per 1M tokens).
+    prices = {"gpt-6.1-terra": (1.0, 5.0), "gpt-6-luna": (0.10, 0.50), "gpt-6.2-sol": (2.0, 10.0),
+              "gpt-5.4-mini": (0.75, 4.50), "gpt-5.4-nano": (0.20, 1.25), "gpt-5.5": (5.0, 30.0)}
     repo = SupabaseRepository(settings.supabase_url, settings.supabase_service_role_key)
     meals = await asyncio.to_thread(recent_photo_meals, repo, args.limit)
     if not meals:
@@ -75,8 +82,8 @@ async def main() -> None:
         ai = OpenAIService(settings.openai_api_key, vision_model=model, chat_model=settings.openai_chat_model,
                            plan_model=settings.openai_plan_model)
         print(f"\n=== vision model: {model} ===")
-        print(f"{'meal':32} {'confirmed':>9} {'new':>6} {'diff':>6}  {'sec':>5}  sources")
-        errors, pct_errors, seconds = [], [], []
+        print(f"{'meal':32} {'confirmed':>9} {'new':>6} {'diff':>6}  {'sec':>5}  {'$':>7}  sources")
+        errors, pct_errors, seconds, costs = [], [], [], []
         for meal in meals:
             image = images.get(meal["id"])
             if image is None:
@@ -95,18 +102,24 @@ async def main() -> None:
                 print(f"{meal['name'][:32]:32} ERROR {type(exc).__name__}: {str(exc)[:80]}")
                 continue
             elapsed = time.perf_counter() - started
+            cost = None
+            if ai.last_usage and model in prices:
+                cost = (ai.last_usage[0] * prices[model][0] + ai.last_usage[1] * prices[model][1]) / 1_000_000
+                costs.append(cost)
+            cost_text = f"{cost:7.4f}" if cost is not None else "      ?"
             diff = analysis.calories - confirmed
             errors.append(abs(diff))
             seconds.append(elapsed)
             if confirmed:
                 pct_errors.append(abs(diff) / confirmed)
             sources = ",".join(sorted({i.nutrition_source for i in analysis.items}))
-            print(f"{meal['name'][:32]:32} {confirmed:9.0f} {analysis.calories:6.0f} {diff:+6.0f}  {elapsed:5.1f}  {sources}")
+            print(f"{meal['name'][:32]:32} {confirmed:9.0f} {analysis.calories:6.0f} {diff:+6.0f}  {elapsed:5.1f}  {cost_text}  {sources}")
         if errors:
             print(
                 f"-> {len(errors)} meals | median abs error {statistics.median(errors):.0f} kcal"
                 f" | median {statistics.median(pct_errors) * 100 if pct_errors else 0:.0f}%"
                 f" | mean time {statistics.mean(seconds):.1f}s"
+                + (f" | ~${statistics.mean(costs):.4f}/photo (~${statistics.mean(costs) * 1000:.2f} per 1000)" if costs else "")
             )
     await usda.aclose()
     await off.aclose()

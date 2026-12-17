@@ -53,6 +53,7 @@ class OpenAIService:
         self.health = health
         self.reasoning_effort = reasoning_effort
         self._no_reasoning_models: set[str] = set()
+        self.last_usage: tuple[int, int] | None = None  # (input_tokens, output_tokens) of the last call
 
     async def ping(self) -> None:
         """Health check: costs no tokens; raises if OpenAI, the key or the model is unusable.
@@ -491,6 +492,7 @@ food_identification = null בכל כוונה חוץ מ-"food_log". weight_kg = n
 
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         usage = getattr(response, "usage", None)
+        self.last_usage = (int(getattr(usage, "input_tokens", 0) or 0), int(getattr(usage, "output_tokens", 0) or 0))
         logger.info(
             "OpenAI request completed | schema=%s | model=%s | elapsed_ms=%s | input_tokens=%s | output_tokens=%s",
             schema_name,

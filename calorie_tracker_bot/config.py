@@ -41,14 +41,14 @@ class Settings:
     @classmethod
     def from_env(cls) -> "Settings":
         load_dotenv()
-        # Backwards compatible with the old OPENAI_MODEL / OPENAI_HIGH_ACCURACY_MODEL names.
-        legacy_model = os.getenv("OPENAI_MODEL", "")
+        # The old OPENAI_MODEL / OPENAI_HIGH_ACCURACY_MODEL variables are no longer read.
         return cls(
             telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", ""),
             openai_api_key=os.getenv("OPENAI_API_KEY", ""),
-            openai_vision_model=os.getenv("OPENAI_VISION_MODEL") or "gpt-5.4-mini",
-            openai_chat_model=os.getenv("OPENAI_CHAT_MODEL") or "gpt-5.4-nano",
-            openai_plan_model=os.getenv("OPENAI_PLAN_MODEL") or legacy_model or "gpt-5.4-mini",
+            # Prices (OpenAI pricing page, per 1M tokens in/out): gpt-6.1-terra $1/$5, gpt-6-luna $0.10/$0.50.
+            openai_vision_model=os.getenv("OPENAI_VISION_MODEL") or "gpt-6.1-terra",
+            openai_chat_model=os.getenv("OPENAI_CHAT_MODEL") or "gpt-6-luna",
+            openai_plan_model=os.getenv("OPENAI_PLAN_MODEL") or "gpt-6.1-terra",
             supabase_url=os.getenv("SUPABASE_URL", ""),
             supabase_service_role_key=os.getenv("SUPABASE_SERVICE_ROLE_KEY", ""),
             app_timezone=os.getenv("APP_TIMEZONE", "Asia/Jerusalem"),
