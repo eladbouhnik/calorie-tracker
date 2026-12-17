@@ -53,21 +53,69 @@ def format_food_analysis(analysis: FoodAnalysis) -> str:
         f"סוכר: {analysis.sugar_g:g}g  |  סיבים: {analysis.fiber_g:g}g  |  נתרן: {analysis.sodium_mg:g}mg",
     ]
 
-    if len(analysis.items) > 1:
+    if analysis.items:
         lines.append("")
         lines.append("📋 פירוט:")
         for item in analysis.items:
             portion = f"{item.estimated_portion_g:g}g" if item.estimated_portion_g else "?"
-            assumption = f" — {item.portion_assumption}" if item.portion_assumption else ""
-            lines.append(f"• {item.name} ({portion}){assumption}")
+            icon = _SOURCE_ICON.get(item.nutrition_source, "")
+            lines.append(f"• {item.name} ({portion}) {icon}".rstrip())
             if item.calories_estimate or item.protein_g_estimate or item.carbs_g_estimate or item.fat_g_estimate:
                 lines.append(
                     f"  {item.calories_estimate:g} קק״ל  |  חלבון {item.protein_g_estimate:g}g  |  "
                     f"פחמ׳ {item.carbs_g_estimate:g}g  |  שומן {item.fat_g_estimate:g}g"
                 )
+        if any(item.nutrition_source for item in analysis.items):
+            lines.append("📚 = מאגר USDA  |  🏷️ = לפי ברקוד/מוצר  |  🤖 = הערכת AI")
 
     lines.extend(["", admin_line])
     return "\n".join(lines)
+
+
+_SOURCE_ICON = {"usda": "📚", "open_food_facts": "🏷️", "ai_estimate": "🤖"}
+
+
+def format_daily_reminder_summary(
+    totals: dict[str, Any],
+    plan: DietPlan,
+    meals: list[dict[str, Any]],
+) -> str:
+    """The 21:00 reminder: the day in numbers."""
+    if not meals:
+        return (
+            "📊 סיכום יומי\n\n"
+            "לא נרשמו ארוחות היום.\n"
+            "אם אכלת — אפשר עדיין לרשום עכשיו: שלח תמונה או /log."
+        )
+    eaten = float(totals.get("calories", 0))
+    target = plan.daily_calories
+    diff = target - eaten
+    protein = float(totals.get("protein_g", 0))
+    if abs(diff) <= target * 0.05:
+        verdict = "🎯 בול ביעד!"
+    elif diff > 0:
+        verdict = f"נותרו {diff:,.0f} קק״ל עד היעד."
+    else:
+        verdict = f"⚠️ {abs(diff):,.0f} קק״ל מעל היעד."
+    protein_line = f"חלבון: {protein:.0f}g / {plan.protein_g:.0f}g"
+    if plan.protein_g and protein < plan.protein_g * 0.8:
+        protein_line += f" — חסרים {plan.protein_g - protein:.0f}g"
+    elif plan.protein_g and protein >= plan.protein_g:
+        protein_line += " ✅"
+    pct = eaten / target if target else 0
+    return "\n".join([
+        "📊 סיכום יומי",
+        "",
+        f"קלוריות: {eaten:,.0f} / {target:,} קק״ל ({pct:.0%})",
+        _progress_bar(min(1.0, pct), width=16),
+        verdict,
+        "",
+        protein_line,
+        f"פחמימות: {float(totals.get('carbs_g', 0)):.0f}g / {plan.carbs_g:.0f}g  |  שומן: {float(totals.get('fat_g', 0)):.0f}g / {plan.fat_g:.0f}g",
+        f"ארוחות שנרשמו: {len(meals)}",
+        "",
+        "לפירוט מלא: /today",
+    ])
 
 
 def format_meal_suggestions(response: MealSuggestionResponse) -> str:

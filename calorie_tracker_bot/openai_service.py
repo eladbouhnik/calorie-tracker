@@ -11,11 +11,9 @@ from pydantic import BaseModel, ValidationError
 
 from .domain import (
     DietPlan,
-    FoodAnalysis,
     FreeTextIntent,
-    MealIdentification,
+    MealItems,
     MealSuggestionResponse,
-    OpenFoodFactsMatch,
     PlanContent,
     PlanRevision,
     UserProfile,
@@ -29,17 +27,47 @@ logger = logging.getLogger(__name__)
 
 
 class OpenAIService:
+    """All OpenAI calls.
+
+    vision_model: the single call per meal photo (identify foods + grams only).
+    chat_model:   cheap model for chat/classification, text meals and corrections.
+    plan_model:   plan writing and meal suggestions (rare calls).
+    """
+
     def __init__(
         self,
         api_key: str,
-        model: str,
-        high_accuracy_model: str,
+        vision_model: str,
+        chat_model: str,
+        plan_model: str,
+        health: Any = None,
+        reasoning_effort: str | None = "low",
+        timeout_seconds: float = 90,
     ) -> None:
         from openai import AsyncOpenAI
 
-        self.client = AsyncOpenAI(api_key=api_key)
-        self.model = model
-        self.high_accuracy_model = high_accuracy_model
+        self.client = AsyncOpenAI(api_key=api_key, timeout=timeout_seconds, max_retries=1)
+        self.vision_model = vision_model
+        self.chat_model = chat_model
+        self.plan_model = plan_model
+        self.health = health
+        self.reasoning_effort = reasoning_effort
+        self._no_reasoning_models: set[str] = set()
+
+    async def ping(self) -> None:
+        """Health check: costs no tokens; raises if OpenAI, the key or the model is unusable.
+
+        The caller (the periodic health job) records the outcome.
+        """
+        await self.client.models.retrieve(self.vision_model)
+
+    def _record(self, exc: BaseException | None) -> None:
+        if self.health is None:
+            return
+        if exc is None:
+            self.health.record_success("openai")
+        elif _is_outage_error(exc):
+            self.health.record_failure("openai", exc)
 
     async def generate_plan(self, profile: UserProfile) -> DietPlan:
         logger.info("OpenAI generate_plan requested | telegram_id=%s", profile.telegram_id)
@@ -66,7 +94,7 @@ class OpenAIService:
 
         prompt = _generate_plan_prompt(profile, target)
         content = await self._json_response(
-            model=self.high_accuracy_model,
+            model=self.plan_model,
             prompt=prompt,
             output_model=PlanContent,
             schema_name="plan_content",
@@ -123,7 +151,7 @@ Requested changes:
 {requested_changes}
 """
         return await self._json_response(
-            model=self.high_accuracy_model,
+            model=self.plan_model,
             prompt=prompt,
             output_model=PlanRevision,
             schema_name="plan_revision",
@@ -131,76 +159,97 @@ Requested changes:
 
     async def identify_meal(
         self,
-        image_bytes: bytes,
-        mime_type: str,
+        images: list[tuple[bytes, str]],
         profile: UserProfile,
-        plan: DietPlan,
-    ) -> MealIdentification:
+    ) -> MealItems:
+        """The one vision call per meal: what is on the plate and how many grams."""
         logger.info(
-            "OpenAI identify_meal requested | telegram_id=%s | image_bytes=%s",
+            "OpenAI identify_meal requested | telegram_id=%s | images=%s | bytes=%s",
             profile.telegram_id,
-            len(image_bytes),
+            len(images),
+            sum(len(b) for b, _ in images),
         )
-        data_url = _to_data_url(image_bytes, mime_type)
-        prompt = f"""Identify all visible food and drink items in the photo. Reason step-by-step before returning results.
+        many = len(images) > 1
+        prompt = f"""{"These " + str(len(images)) + " photos all show the SAME meal; count an item seen in several photos once." if many else "Identify the meal in the photo."}
 
-Step 1 — Identification: Name every visible food and drink item as specifically as possible (dish name, brand, cooking method).
-Step 2 — Portion estimation: For each item, estimate portion in grams using visual cues — plate/bowl size, utensil scale, standard serving conventions, food thickness and spread.
-Step 3 — Ingredients: List likely ingredients for each item (matters for allergens and macro accuracy).
-Step 4 — Confidence: Assign confidence per item based on visibility and ambiguity.
-Step 5 — Verify: Confirm no significant items were missed before finalizing.
+Your job is ONLY to identify foods and estimate grams. Do NOT compute meal calories — the
+code computes them from a nutrition database.
 
-Return:
-- visible_items: each item with name, estimated portion in grams, likely ingredients, and confidence
-- search_terms: English names suitable for Open Food Facts (prefer common or branded names)
-- notes: any relevant observations (e.g. cooking method, hidden sauces, obscured items, uncertain portions)
+For every distinct food or drink:
+- name: short Hebrew name.
+- search_term: English, USDA FoodData Central style, including preparation state, e.g.
+  "rice, white, cooked", "chicken breast, grilled", "bread, pita, white", "hummus",
+  "egg, whole, fried", "olive oil". Use the cooked/as-eaten form, never raw/dry unless it is eaten raw.
+- grams: edible weight as eaten. Use plate (~26 cm) / bowl / cutlery / hand size as scale.
+  Include visible oil, sauce and dressing as their own items when they add calories.
+- is_packaged + brand: true only for a packaged/branded product (yogurt cup, protein bar, can, bottle).
+- confidence: 0-1 for this item's identity and weight.
+- fallback_per_100g: typical nutrition per 100 g of this item as eaten. Only used if the
+  database has no entry, so give realistic values.
 
-Do not estimate final nutrition here — that happens in the next step.
+Also:
+- barcode: the digits of a product barcode if one is clearly readable in the photo, else "".
+- meal_name: short Hebrew name for the whole meal.
+- meal_type: breakfast/lunch/dinner/snack/unknown. kosher_type: meat/dairy/pareve/unknown.
+- notes: one short Hebrew sentence only if something is genuinely uncertain, else "".
 
-User preferences to consider: {profile.preferences}
-Plan restrictions: {plan.restrictions}
+User dietary notes: {", ".join(profile.preferences) or "none"}
 """
         return await self._json_response(
-            model=self.high_accuracy_model,
+            model=self.vision_model,
             prompt=prompt,
-            output_model=MealIdentification,
-            schema_name="meal_identification",
-            image_url=data_url,
+            output_model=MealItems,
+            schema_name="meal_items",
+            image_urls=[_to_data_url(b, m) for b, m in images],
         )
 
-    async def analyze_meal(
-        self,
-        identification: MealIdentification,
-        open_food_facts_matches: list[OpenFoodFactsMatch],
-        profile: UserProfile,
-        plan: DietPlan,
-        user_remarks: str = "",
-        now: datetime | None = None,
-        today_totals: dict[str, Any] | None = None,
-        recent_meals: list[dict[str, Any]] | None = None,
-    ) -> FoodAnalysis:
+    async def parse_text_meal(self, text: str, profile: UserProfile) -> MealItems:
         logger.info(
-            "OpenAI analyze_meal requested | telegram_id=%s | items=%s | off_matches=%s | remarks_length=%s",
+            "OpenAI parse_text_meal requested | telegram_id=%s | text_length=%s",
             profile.telegram_id,
-            len(identification.visible_items),
-            len(open_food_facts_matches),
-            len(user_remarks),
+            len(text),
         )
-        prompt = _analyze_meal_prompt(
-            identification=identification,
-            open_food_facts_matches=open_food_facts_matches,
-            profile=profile,
-            plan=plan,
-            user_remarks=user_remarks,
-            now=now,
-            today_totals=today_totals,
-            recent_meals=recent_meals,
-        )
+        prompt = f"""Turn this meal description into a list of foods with grams.
+Do NOT compute meal calories — the code does that from a nutrition database.
+
+{_ITEM_FIELD_RULES}
+
+Meal description: "{text}"
+User dietary notes: {", ".join(profile.preferences) or "none"}
+"""
         return await self._json_response(
-            model=self.high_accuracy_model,
+            model=self.chat_model,
             prompt=prompt,
-            output_model=FoodAnalysis,
-            schema_name="food_analysis",
+            output_model=MealItems,
+            schema_name="meal_items",
+        )
+
+    async def correct_meal(self, current: MealItems, correction: str, profile: UserProfile) -> MealItems:
+        """Apply the user's correction to the item list (text only — cheap model)."""
+        logger.info(
+            "OpenAI correct_meal requested | telegram_id=%s | items=%s | correction_length=%s",
+            profile.telegram_id,
+            len(current.items),
+            len(correction),
+        )
+        prompt = f"""The user corrected a logged meal. Return the full corrected item list.
+- Apply the correction exactly: changed names, grams, added or removed items.
+- Keep every item the correction does not mention unchanged.
+- If the user gives a quantity like "2 slices" or "a cup", convert it to grams.
+- Do NOT compute meal calories.
+
+{_ITEM_FIELD_RULES}
+
+Current meal (JSON):
+{current.model_dump_json(indent=1)}
+
+User correction: "{correction}"
+"""
+        return await self._json_response(
+            model=self.chat_model,
+            prompt=prompt,
+            output_model=MealItems,
+            schema_name="meal_items",
         )
 
     async def suggest_meals(
@@ -260,81 +309,10 @@ Previous suggestion feedback (use to avoid repeated choices and honour preferenc
 {json.dumps(recent_suggestion_feedback[-10:], ensure_ascii=False, indent=2)}
 """
         return await self._json_response(
-            model=self.high_accuracy_model,
+            model=self.plan_model,
             prompt=prompt,
             output_model=MealSuggestionResponse,
             schema_name="meal_suggestions",
-        )
-
-    async def identify_meal_from_text(
-        self,
-        text: str,
-        profile: UserProfile,
-        plan: DietPlan,
-    ) -> MealIdentification:
-        logger.info(
-            "OpenAI identify_meal_from_text requested | telegram_id=%s | text_length=%s",
-            profile.telegram_id,
-            len(text),
-        )
-        prompt = f"""Parse the following meal description into structured food items.
-
-Return:
-- visible_items: each item with name, estimated portion in grams, likely ingredients, and confidence
-- search_terms: English names suitable for Open Food Facts (prefer common or branded names)
-- notes: any relevant observations (e.g. unclear portion, approximate amount)
-
-Meal description: "{text}"
-
-User preferences to consider: {profile.preferences}
-Plan restrictions: {plan.restrictions}
-"""
-        return await self._json_response(
-            model=self.model,
-            prompt=prompt,
-            output_model=MealIdentification,
-            schema_name="meal_identification",
-        )
-
-    async def identify_meal_multi(
-        self,
-        images: list[tuple[bytes, str]],
-        profile: UserProfile,
-        plan: DietPlan,
-    ) -> MealIdentification:
-        logger.info(
-            "OpenAI identify_meal_multi requested | telegram_id=%s | images=%s",
-            profile.telegram_id,
-            len(images),
-        )
-        if len(images) == 1:
-            return await self.identify_meal(images[0][0], images[0][1], profile, plan)
-        data_urls = [_to_data_url(img_bytes, mime) for img_bytes, mime in images]
-        prompt = f"""Identify all visible food and drink items across all {len(images)} photos. These photos are all part of the same meal. Reason step-by-step before returning results.
-
-Step 1 — Identification: For each photo, name every visible food and drink item as specifically as possible (dish name, brand, cooking method).
-Step 2 — Deduplication: Items appearing in multiple photos are the same physical item — count them once.
-Step 3 — Portion estimation: Estimate portion in grams using visual cues — plate/bowl size, utensil scale, standard serving conventions, food thickness and spread.
-Step 4 — Ingredients: List likely ingredients for each item (matters for allergens and macro accuracy).
-Step 5 — Confidence: Assign confidence per item based on visibility and ambiguity.
-Step 6 — Verify: Confirm all significant items across all photos are included before finalizing.
-
-Return:
-- visible_items: all items from all photos combined, each with name, estimated portion in grams, likely ingredients, and confidence
-- search_terms: English names suitable for Open Food Facts (prefer common or branded names)
-- notes: any relevant observations (e.g. cooking method, hidden sauces, obscured items, uncertain portions)
-
-Do not estimate final nutrition here — that happens in the next step.
-
-User preferences to consider: {profile.preferences}
-Plan restrictions: {plan.restrictions}
-"""
-        return await self._json_response(
-            model=self.high_accuracy_model,
-            prompt=prompt,
-            output_model=MealIdentification,
-            schema_name="meal_identification",
-            image_urls=data_urls,
         )
 
     async def classify_and_respond(
@@ -387,10 +365,8 @@ Plan restrictions: {plan.restrictions}
 
 עבור "food_log":
 - reply = אישור קצר בעברית (כגון "יאללה, מנתח! 🍽️")
-- food_identification: מלא את כל שדות הזיהוי
-  - visible_items: רשימת פריטי מזון — לכל פריט: name, estimated_portion_g (גרמים), likely_ingredients, confidence (0-1)
-  - search_terms: שמות באנגלית מתאימים ל-Open Food Facts (לדוגמה: "chicken breast", "white rice")
-  - notes: הערות רלוונטיות (כמות משוערת, אי-ודאות)
+- food_identification: רשימת המזונות והגרמים בלבד (בלי לחשב קלוריות לארוחה):
+{_ITEM_FIELD_RULES}
 
 עבור "chat":
 - reply = תשובה מועילה, ספציפית, ממוקדת בעברית. הסתמך על ההיסטוריה אם יש כזו.
@@ -399,7 +375,7 @@ Plan restrictions: {plan.restrictions}
 הודעת המשתמש: "{text}"
 """
         return await self._json_response(
-            model=self.model,
+            model=self.chat_model,
             prompt=prompt,
             output_model=FreeTextIntent,
             schema_name="free_text_intent",
@@ -437,25 +413,38 @@ Plan restrictions: {plan.restrictions}
         schema = _openai_strict_schema(output_model.model_json_schema())
         started = time.perf_counter()
         logger.info(
-            "OpenAI request started | schema=%s | model=%s | has_image=%s | history_turns=%s",
+            "OpenAI request started | schema=%s | model=%s | images=%s | history_turns=%s",
             schema_name,
             model,
-            bool(image_url),
+            len(image_urls or []) + (1 if image_url else 0),
             len(history) // 2 if history else 0,
         )
+        request: dict[str, Any] = {
+            "model": model,
+            "input": input_messages,
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": schema_name,
+                    "schema": schema,
+                    "strict": True,
+                }
+            },
+        }
+        if self.reasoning_effort and model not in self._no_reasoning_models:
+            request["reasoning"] = {"effort": self.reasoning_effort}
         try:
-            response = await self.client.responses.create(
-                model=model,
-                input=input_messages,
-                text={
-                    "format": {
-                        "type": "json_schema",
-                        "name": schema_name,
-                        "schema": schema,
-                        "strict": True,
-                    }
-                },
-            )
+            try:
+                response = await self.client.responses.create(**request)
+            except Exception as exc:
+                # Some models don't accept a reasoning setting: remember and retry without it.
+                if "reasoning" in request and "reasoning" in str(exc).lower() and _status(exc) == 400:
+                    logger.info("Model rejects reasoning.effort; retrying without | model=%s", model)
+                    self._no_reasoning_models.add(model)
+                    request.pop("reasoning")
+                    response = await self.client.responses.create(**request)
+                else:
+                    raise
         except TypeError:
             logger.warning(
                 "OpenAI SDK rejected structured text format; retrying schema-in-prompt fallback | schema=%s",
@@ -477,10 +466,12 @@ Plan restrictions: {plan.restrictions}
                 model=model,
                 input=fallback_messages,
             )
-        except Exception:
+        except Exception as exc:
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             logger.exception("OpenAI request failed | schema=%s | elapsed_ms=%s", schema_name, elapsed_ms)
+            self._record(exc)
             raise
+        self._record(None)
 
         text = _extract_output_text(response)
         try:
@@ -490,11 +481,14 @@ Plan restrictions: {plan.restrictions}
             parsed = output_model.model_validate(json.loads(_extract_json_object(text)))
 
         elapsed_ms = int((time.perf_counter() - started) * 1000)
+        usage = getattr(response, "usage", None)
         logger.info(
-            "OpenAI request completed | schema=%s | elapsed_ms=%s | output_chars=%s",
+            "OpenAI request completed | schema=%s | model=%s | elapsed_ms=%s | input_tokens=%s | output_tokens=%s",
             schema_name,
+            model,
             elapsed_ms,
-            len(text),
+            getattr(usage, "input_tokens", None),
+            getattr(usage, "output_tokens", None),
         )
         return parsed
 
@@ -531,74 +525,6 @@ Suggest 8-12 preferred_foods and list clear restrictions based on their goal and
 """
 
 
-def _analyze_meal_prompt(
-    identification: MealIdentification,
-    open_food_facts_matches: list[OpenFoodFactsMatch],
-    profile: UserProfile,
-    plan: DietPlan,
-    user_remarks: str,
-    now: datetime | None,
-    today_totals: dict[str, Any] | None,
-    recent_meals: list[dict[str, Any]] | None,
-) -> str:
-    now_str = (now or datetime.utcnow()).isoformat()
-
-    today_context = ""
-    if today_totals and today_totals.get("meals", 0) > 0:
-        eaten = today_totals.get("calories", 0)
-        remaining = max(0, plan.daily_calories - eaten)
-        today_context = (
-            f"\nToday so far: {eaten:.0f} kcal eaten across {today_totals['meals']} meals "
-            f"(~{remaining:.0f} kcal remaining toward {plan.daily_calories} kcal target). "
-            f"Protein: {today_totals.get('protein_g', 0):.0f}g | "
-            f"Carbs: {today_totals.get('carbs_g', 0):.0f}g | "
-            f"Fat: {today_totals.get('fat_g', 0):.0f}g"
-        )
-
-    recent_context = ""
-    if recent_meals:
-        names = [f.get("name", "?") for f in recent_meals[:3]]
-        recent_context = f"\nRecent meals (for context, avoid duplicate logging): {', '.join(names)}"
-
-    correction_block = ""
-    if user_remarks:
-        correction_block = f"""⚠️ USER CORRECTION — READ THIS FIRST ⚠️
-The user explicitly corrected this meal after seeing the initial analysis.
-Correction: "{user_remarks}"
-→ Apply this correction precisely. Override any conflicting part of the original identification below.
-→ If the user states a different food name, portion size, or quantity — use their version, not the original.
-→ Do NOT anchor to the original identification for anything the correction addresses.
-
-"""
-
-    return f"""{correction_block}Compute the final nutrition analysis for this meal.
-
-Use Open Food Facts data when available and relevant. Fall back to AI estimate when not.
-If both sources used, set source to mixed. Classify kosher_type as meat, dairy, pareve, or unknown.
-Give conservative estimates. Confidence should reflect data quality.
-Write ai_notes in Hebrew — 1 short sentence only if there is something genuinely noteworthy (e.g. unusual portion, unclear item). Leave empty otherwise.
-
-For each item in `items`, fill:
-- portion_assumption: brief Hebrew explanation of how the portion was estimated (e.g. "חצי קערה בינונית, ~150g", "חזה עוף בינוני ללא עצם")
-- calories_estimate, protein_g_estimate, carbs_g_estimate, fat_g_estimate: this item's contribution to total nutrition
-The sum of all items' estimates should approximately equal the meal totals.
-
-Current time: {now_str}
-{today_context}
-{recent_context}
-
-User: {json.dumps(_profile_for_prompt(profile), ensure_ascii=False, indent=2)}
-Plan: daily {plan.daily_calories} kcal | protein {plan.protein_g:.0f}g | carbs {plan.carbs_g:.0f}g | fat {plan.fat_g:.0f}g
-Restrictions: {plan.restrictions}
-
-Original meal identification{' (may be partially wrong — apply user correction above)' if user_remarks else ''}:
-{identification.model_dump_json(indent=2)}
-
-Open Food Facts matches:
-{json.dumps([{"query": m.query, "product_name": m.product_name, "confidence": m.confidence, "nutrition_per_100g": m.nutrition_per_100g, "allergens": m.allergens} for m in open_food_facts_matches], ensure_ascii=False, indent=2)}
-"""
-
-
 def _profile_for_prompt(profile: UserProfile) -> dict[str, Any]:
     return {
         "name": profile.name,
@@ -621,6 +547,35 @@ def _food_calories(food: dict[str, Any]) -> float:
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
+
+_ITEM_FIELD_RULES = """For every food: name (short Hebrew), search_term (English, USDA FoodData Central
+style incl. preparation, e.g. "rice, white, cooked", "chicken breast, grilled"), grams (as eaten),
+is_packaged + brand (true only for a branded packaged product), confidence (0-1), and
+fallback_per_100g (typical nutrition per 100 g as eaten — used only if the database has no entry).
+Also: meal_name (Hebrew), meal_type, kosher_type (meat/dairy/pareve/unknown), barcode ("" unless
+digits were given), notes (one short Hebrew sentence or "")."""
+
+
+def _status(exc: BaseException) -> int | None:
+    status = getattr(exc, "status_code", None)
+    return int(status) if isinstance(status, int) else None
+
+
+def _is_outage_error(exc: BaseException) -> bool:
+    """Errors that mean 'OpenAI is not answering us' (vs. a bad request from our side)."""
+    name = type(exc).__name__
+    if name in {
+        "APIConnectionError",
+        "APITimeoutError",
+        "InternalServerError",
+        "RateLimitError",
+        "AuthenticationError",
+        "PermissionDeniedError",
+    }:
+        return True
+    status = _status(exc)
+    return status is not None and (status >= 500 or status in (401, 403, 429))
+
 
 def _to_data_url(image_bytes: bytes, mime_type: str) -> str:
     encoded = base64.b64encode(image_bytes).decode("ascii")

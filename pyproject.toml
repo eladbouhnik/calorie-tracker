@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "calorie-tracker-bot"
-version = "0.2.0"
-description = "Telegram bot for AI-assisted calorie tracking with Supabase and Open Food Facts."
+version = "0.3.0"
+description = "Telegram bot for AI-assisted calorie tracking with Supabase, USDA FoodData Central and Open Food Facts."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -14,8 +14,10 @@ dependencies = [
   "supabase>=2.0.0",
   "pydantic>=2.7.0",
   "httpx>=0.27.0",
-  "apscheduler>=3.10.4",
-  "python-dotenv>=1.0.1"
+  "apscheduler>=3.10.4,<4",
+  "python-dotenv>=1.0.1",
+  "Pillow>=10.0",
+  "pyzbar>=0.1.9"
 ]
 
 [project.optional-dependencies]

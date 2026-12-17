@@ -32,6 +32,7 @@ class KosherType(StrEnum):
 
 class NutritionSource(StrEnum):
     OPEN_FOOD_FACTS = "open_food_facts"
+    USDA = "usda"
     AI_ESTIMATE = "ai_estimate"
     MIXED = "mixed"
     MANUAL = "manual"
@@ -114,11 +115,52 @@ class AnalyzedFoodItem(BaseModel):
     protein_g_estimate: float = Field(default=0, ge=0)
     carbs_g_estimate: float = Field(default=0, ge=0)
     fat_g_estimate: float = Field(default=0, ge=0)
+    # Where the per-100g numbers came from (usda / open_food_facts / ai_estimate) and which entry.
+    nutrition_source: str = ""
+    source_label: str = ""
 
 
 class MealIdentification(BaseModel):
+    """Legacy identification shape (kept so old pending rows still load)."""
+
     visible_items: list[FoodItemEstimate]
     search_terms: list[str] = Field(default_factory=list)
+    notes: str = ""
+
+
+class Per100g(BaseModel):
+    """Nutrition per 100 g of the item as eaten. From a database, or the AI's fallback guess."""
+
+    calories: float = Field(ge=0)
+    protein_g: float = Field(ge=0)
+    carbs_g: float = Field(ge=0)
+    fat_g: float = Field(ge=0)
+    sugar_g: float = Field(default=0, ge=0)
+    fiber_g: float = Field(default=0, ge=0)
+    sodium_mg: float = Field(default=0, ge=0)
+
+
+class MealItem(BaseModel):
+    """One food the AI saw. The AI identifies it and its grams — the code computes calories."""
+
+    name: str  # Hebrew display name
+    search_term: str  # English, USDA style incl. preparation, e.g. "rice, white, cooked"
+    grams: float = Field(ge=0)
+    is_packaged: bool = False
+    brand: str = ""
+    confidence: float = Field(ge=0, le=1)
+    # Used only when no database entry is found (or the found one is clearly a wrong match).
+    fallback_per_100g: Per100g
+
+
+class MealItems(BaseModel):
+    """Output of the single vision call (and of text parsing / corrections)."""
+
+    meal_name: str
+    meal_type: Literal["breakfast", "lunch", "dinner", "snack", "unknown"] = "unknown"
+    kosher_type: KosherType = KosherType.UNKNOWN
+    items: list[MealItem]
+    barcode: str = ""  # digits of a clearly readable barcode, "" if none
     notes: str = ""
 
 
@@ -192,4 +234,4 @@ class MealSuggestionResponse(BaseModel):
 class FreeTextIntent(BaseModel):
     intent: Literal["food_log", "chat"]
     reply: str
-    food_identification: MealIdentification | None = None
+    food_identification: MealItems | None = None

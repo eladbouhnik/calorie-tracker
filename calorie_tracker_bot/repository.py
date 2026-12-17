@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timedelta
 from typing import Any
@@ -428,20 +429,18 @@ class SupabaseRepository:
         )
         return result.data[0]
 
-    def get_users_for_reminder_restore(self) -> list[tuple[int, bool]]:
+    def get_users_for_reminder_restore(self) -> list[dict[str, Any]]:
+        """Users with an accepted plan: id, telegram_id, name, abs_workout."""
         logger.info("Supabase get users for reminder restore")
         result = (
             self.client.table("users")
-            .select("telegram_id,abs_workout")
+            .select("id,telegram_id,name,abs_workout")
             .filter("plan_id", "not.is", "null")
             .execute()
         )
         rows = result.data or []
         logger.info("Supabase reminder restore users found | count=%s", len(rows))
-        return [
-            (int(row["telegram_id"]), bool(row.get("abs_workout")))
-            for row in rows
-        ]
+        return rows
 
     def list_users(self, limit: int = 50) -> list[dict[str, Any]]:
         logger.info("Supabase list users | limit=%s", limit)
@@ -488,33 +487,134 @@ class SupabaseRepository:
 
     def daily_macro_totals(self, user_id: str, start_iso: str, end_iso: str) -> dict[str, Any]:
         """Sum macros for foods in the given UTC window. Returns totals dict."""
+        return sum_food_totals(self.foods_between(user_id, start_iso, end_iso))
+
+    def day_overview(self, user_id: str, start_iso: str, end_iso: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Totals and the meal rows for one window, from a single query."""
         foods = self.foods_between(user_id, start_iso, end_iso)
-        totals: dict[str, float] = {
-            "calories": 0, "protein_g": 0, "carbs_g": 0,
-            "fat_g": 0, "sugar_g": 0, "fiber_g": 0, "sodium_mg": 0,
-        }
-        for food in foods:
-            for fv in (food.get("food_values") or []):
-                for key in totals:
-                    totals[key] += float(fv.get(key) or 0)
-        return {"meals": len(foods), **{k: round(v, 1) for k, v in totals.items()}}
+        return sum_food_totals(foods), foods
+
+    def count_foods_between(self, user_id: str, start_iso: str, end_iso: str) -> int:
+        result = (
+            self.client.table("foods")
+            .select("id")
+            .eq("user_id", user_id)
+            .gte("date", start_iso)
+            .lt("date", end_iso)
+            .limit(1)
+            .execute()
+        )
+        return len(result.data or [])
+
+    def has_weight_between(self, user_id: str, start_iso: str, end_iso: str) -> bool:
+        result = (
+            self.client.table("weight_logs")
+            .select("id")
+            .eq("user_id", user_id)
+            .gte("logged_at", start_iso)
+            .lt("logged_at", end_iso)
+            .limit(1)
+            .execute()
+        )
+        return bool(result.data)
+
+    # ── Reminder preferences (reminders.enabled is the on/off switch) ───────
+
+    def get_reminder_settings(self, user_id: str) -> dict[str, bool]:
+        result = (
+            self.client.table("reminders")
+            .select("reminder_type,enabled")
+            .eq("user_id", user_id)
+            .execute()
+        )
+        return {row["reminder_type"]: bool(row.get("enabled")) for row in (result.data or [])}
+
+    def set_reminder_enabled(self, user_id: str, reminder_type: str, schedule: str, enabled: bool) -> None:
+        logger.info(
+            "Supabase set reminder enabled | user_id=%s | reminder_type=%s | enabled=%s",
+            user_id,
+            reminder_type,
+            enabled,
+        )
+        self.client.table("reminders").upsert(
+            {
+                "user_id": user_id,
+                "reminder_type": reminder_type,
+                "schedule": schedule,
+                "enabled": enabled,
+            },
+            on_conflict="user_id,reminder_type",
+        ).execute()
+
+    def ensure_reminder_rows(self, user_id: str, defaults: dict[str, tuple[str, bool]]) -> dict[str, bool]:
+        """Insert rows for reminder types the user doesn't have yet. Never overwrites a choice."""
+        existing = self.get_reminder_settings(user_id)
+        missing = [
+            {
+                "user_id": user_id,
+                "reminder_type": reminder_type,
+                "schedule": schedule,
+                "enabled": enabled,
+            }
+            for reminder_type, (schedule, enabled) in defaults.items()
+            if reminder_type not in existing
+        ]
+        if missing:
+            self.client.table("reminders").insert(missing).execute()
+            for row in missing:
+                existing[row["reminder_type"]] = row["enabled"]
+        return {key: existing[key] for key in defaults}
+
+    # ── Durable conversation state (table bot_state) ─────────────────────────
+
+    def load_all_state(self) -> list[dict[str, Any]]:
+        result = self.client.table("bot_state").select("telegram_id,key,value").execute()
+        return result.data or []
+
+    def save_state(self, telegram_id: int, key: str, value: Any) -> None:
+        self.client.table("bot_state").upsert(
+            {
+                "telegram_id": str(telegram_id),
+                "key": key,
+                "value": value,
+                "updated_at": datetime.utcnow().isoformat(),
+            },
+            on_conflict="telegram_id,key",
+        ).execute()
+
+    def delete_state(self, telegram_id: int, key: str) -> None:
+        self.client.table("bot_state").delete().eq("telegram_id", str(telegram_id)).eq("key", key).execute()
+
+    # ── Health / keep-alive ─────────────────────────────────────────────────
+
+    def ping(self) -> None:
+        """Cheapest possible round trip; raises if Supabase does not answer."""
+        self.client.table("users").select("id").limit(1).execute()
+
+    def keepalive(self) -> None:
+        """Read + write so the free Supabase project registers activity and never pauses."""
+        self.ping()
+        try:
+            self.save_state(0, "keepalive", {"at": datetime.utcnow().isoformat()})
+        except Exception as exc:  # bot_state may not exist yet; the read alone still counts
+            logger.info("Keepalive write skipped | error=%s", exc)
+
+    def list_admin_telegram_ids(self) -> list[int]:
+        result = self.client.table("users").select("telegram_id").eq("is_admin", True).execute()
+        return [int(row["telegram_id"]) for row in (result.data or [])]
 
     def weekly_summary(self, user_id: str, timezone: str) -> list[dict[str, Any]]:
-        """Return list of 7 daily dicts (oldest first), each with date + macro totals."""
+        """Return list of 7 daily dicts (oldest first), each with date + macro totals.
+
+        One query for the whole week, grouped locally (was 7 sequential queries).
+        """
         tz = ZoneInfo(timezone)
         today = datetime.now(tz).date()
-        result = []
-        for offset in range(6, -1, -1):
-            day = today - timedelta(days=offset)
-            day_start = datetime(day.year, day.month, day.day, tzinfo=tz)
-            day_end = day_start + timedelta(days=1)
-            totals = self.daily_macro_totals(
-                user_id,
-                day_start.isoformat(),
-                day_end.isoformat(),
-            )
-            result.append({"date": day.isoformat(), **totals})
-        return result
+        first_day = today - timedelta(days=6)
+        week_start = datetime(first_day.year, first_day.month, first_day.day, tzinfo=tz)
+        week_end = datetime(today.year, today.month, today.day, tzinfo=tz) + timedelta(days=1)
+        foods = self.foods_between(user_id, week_start.isoformat(), week_end.isoformat())
+        return group_daily_totals(foods, tz, first_day, days=7)
 
     def all_time_stats(self, user_id: str, timezone: str) -> dict[str, Any]:
         """Return aggregate stats for all-time summary."""
@@ -582,6 +682,87 @@ class SupabaseRepository:
             "weight_start": weight_start,
             "weight_current": weight_current,
         }
+
+
+_TOTAL_KEYS = ("calories", "protein_g", "carbs_g", "fat_g", "sugar_g", "fiber_g", "sodium_mg")
+
+
+def sum_food_totals(foods: list[dict[str, Any]]) -> dict[str, Any]:
+    totals: dict[str, float] = {key: 0.0 for key in _TOTAL_KEYS}
+    for food in foods:
+        for fv in (food.get("food_values") or []):
+            for key in totals:
+                totals[key] += float(fv.get(key) or 0)
+    return {"meals": len(foods), **{k: round(v, 1) for k, v in totals.items()}}
+
+
+def group_daily_totals(foods: list[dict[str, Any]], tz: ZoneInfo, first_day: Any, days: int) -> list[dict[str, Any]]:
+    buckets: dict[str, list[dict[str, Any]]] = {
+        (first_day + timedelta(days=offset)).isoformat(): [] for offset in range(days)
+    }
+    for food in foods:
+        raw = food.get("date") or ""
+        try:
+            local_day = datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(tz).date().isoformat()
+        except ValueError:
+            continue
+        if local_day in buckets:
+            buckets[local_day].append(food)
+    return [{"date": day, **sum_food_totals(rows)} for day, rows in buckets.items()]
+
+
+class AsyncRepository:
+    """Runs every Supabase call in a worker thread so one slow query can't freeze the bot.
+
+    Also reports each call's outcome to the health monitor. Pure helpers that
+    don't touch the network are passed through unchanged.
+    """
+
+    _PURE = {"user_profile_from_row", "plan_from_row"}
+
+    def __init__(self, repo: SupabaseRepository, health: Any = None, timeout_seconds: float = 30) -> None:
+        self._repo = repo
+        self._health = health
+        self._timeout = timeout_seconds
+
+    @property
+    def sync(self) -> SupabaseRepository:
+        return self._repo
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._repo, name)
+        if name in self._PURE or not callable(attr):
+            return attr
+
+        async def call(*args: Any, **kwargs: Any) -> Any:
+            try:
+                result = await asyncio.wait_for(
+                    asyncio.to_thread(attr, *args, **kwargs), timeout=self._timeout
+                )
+            except Exception as exc:
+                if self._health is not None and _is_connectivity_error(exc):
+                    self._health.record_failure("supabase", exc)
+                raise
+            if self._health is not None:
+                self._health.record_success("supabase")
+            return result
+
+        call.__name__ = name
+        return call
+
+
+def _is_connectivity_error(exc: BaseException) -> bool:
+    """Network/timeouts/5xx count as 'Supabase down'; a bad query does not."""
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError)):
+        return True
+    name = type(exc).__name__.lower()
+    if any(word in name for word in ("connect", "timeout", "network", "remoteprotocol", "readerror")):
+        return True
+    code = getattr(exc, "code", None)
+    try:
+        return code is not None and int(code) >= 500
+    except (TypeError, ValueError):
+        return False
 
 
 def _url_host(url: str) -> str:

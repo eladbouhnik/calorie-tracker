@@ -5,7 +5,9 @@ from typing import Any
 
 
 NUTRIENT_KEYS = {
-    "calories": ("energy-kcal_100g", "energy-kcal", "energy-kcal_serving"),
+    # Per-100g only. "energy-kcal_serving" used to be listed here, which scaled a
+    # per-serving number as if it were per 100 g.
+    "calories": ("energy-kcal_100g", "energy-kcal"),
     "protein_g": ("proteins_100g", "proteins"),
     "carbs_g": ("carbohydrates_100g", "carbohydrates"),
     "fat_g": ("fat_100g", "fat"),
@@ -43,6 +45,10 @@ def extract_nutrition_per_100g(nutriments: dict[str, Any]) -> dict[str, float]:
         value = _first_numeric(nutriments, aliases)
         if value is not None:
             extracted[target] = value
+    if "calories" not in extracted:
+        kj = _first_numeric(nutriments, ("energy-kj_100g", "energy_100g"))
+        if kj is not None:
+            extracted["calories"] = round(kj / 4.184, 1)
     if "sodium_g" in extracted:
         extracted["sodium_mg"] = extracted.pop("sodium_g") * 1000
     return extracted
