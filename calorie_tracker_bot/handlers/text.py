@@ -8,7 +8,16 @@ from telegram.ext import ContextTypes
 
 from ..localization import message
 from ..services import Services, get_services, telegram_id_of
-from .commands import halavi, handle_suggestion_freeform_feedback, parse_weight, plan_food, save_weight
+from .commands import (
+    halavi,
+    handle_suggestion_freeform_feedback,
+    parse_weight,
+    plan_food,
+    save_weight,
+    stats_command,
+    today_command,
+    week_command,
+)
 from .meals import handle_meal_review_text, handle_text_meal_prompt_reply, process_text_meal
 from .onboarding_flow import handle_onboarding_text, handle_password, handle_plan_review_text
 
@@ -74,10 +83,22 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     elif state == "pending_suggestion_feedback":
         await handle_suggestion_freeform_feedback(update, services, telegram_id, text)
     else:
-        await _free_text(update, services, telegram_id, text)
+        await _free_text(update, context, services, telegram_id, text)
 
 
-async def _free_text(update: Update, services: Services, telegram_id: int, text: str) -> None:
+# Free-text intents that are answered by an existing command's output.
+_INTENT_COMMANDS = {
+    "show_today": today_command,
+    "show_week": week_command,
+    "show_stats": stats_command,
+    "suggest_meal": plan_food,
+    "halavi": halavi,
+}
+
+
+async def _free_text(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, services: Services, telegram_id: int, text: str
+) -> None:
     row = await services.repo.get_user_by_telegram_id(telegram_id)
     if not row:
         await update.effective_message.reply_text(message("intro_no_profile"))
@@ -91,8 +112,22 @@ async def _free_text(update: Update, services: Services, telegram_id: int, text:
     today_totals = await services.repo.daily_macro_totals(row["id"], *services.day_window())
     history = services.state.chat_histories.get(telegram_id, [])
     intent = await services.ai.classify_and_respond(text, profile, plan, today_totals, history)
+    logger.info("Free text classified | telegram_id=%s | intent=%s", telegram_id, intent.intent)
     if intent.intent == "food_log":
         await process_text_meal(update, services, telegram_id, profile, text, meal=intent.food_identification)
+        return
+    command = _INTENT_COMMANDS.get(intent.intent)
+    if command is not None:
+        context.args = []
+        await command(update, context)
+        return
+    if intent.intent in ("log_weight", "weight_prompt"):
+        weight = parse_weight(str(intent.weight_kg)) if intent.weight_kg is not None else None
+        if intent.intent == "log_weight" and weight is not None:
+            await save_weight(update, services, row, weight)
+        else:
+            services.state.pending_weight_entry.add(telegram_id)
+            await update.effective_message.reply_text(message("weight_entry_prompt"))
         return
     chat_history = services.state.chat_histories.setdefault(telegram_id, [])
     chat_history.extend([{"role": "user", "content": text}, {"role": "assistant", "content": intent.reply}])

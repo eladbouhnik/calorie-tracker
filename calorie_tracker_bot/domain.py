@@ -231,7 +231,24 @@ class MealSuggestionResponse(BaseModel):
     notes: str = ""
 
 
+FREE_TEXT_INTENTS = (
+    "food_log",       # describes food eaten -> log it
+    "show_today",     # "what did I eat today" -> /today
+    "show_week",      # "how was my week" -> /week
+    "show_stats",     # overall progress / streak / weight trend -> /stats
+    "log_weight",     # "I weigh 73.5" -> save weight
+    "weight_prompt",  # wants to record weight but gave no number -> /weight
+    "suggest_meal",   # "what should I eat" -> /plan_food
+    "halavi",         # "can I eat dairy yet" -> /halavi
+    "chat",           # a real question / conversation
+)
+
+
 class FreeTextIntent(BaseModel):
-    intent: Literal["food_log", "chat"]
+    intent: Literal[
+        "food_log", "show_today", "show_week", "show_stats", "log_weight",
+        "weight_prompt", "suggest_meal", "halavi", "chat",
+    ]
     reply: str
     food_identification: MealItems | None = None
+    weight_kg: float | None = None
