@@ -166,3 +166,16 @@ create table if not exists weight_logs (
 );
 
 create index if not exists idx_weight_logs_user_logged_at on weight_logs(user_id, logged_at desc);
+
+-- 2026-12: durable bot state + USDA source (same as migrations/2026_12_bot_state_and_usda.sql)
+create table if not exists bot_state (
+  telegram_id text not null,
+  key text not null,
+  value jsonb not null default '{}'::jsonb,
+  updated_at timestamptz not null default now(),
+  primary key (telegram_id, key)
+);
+alter table bot_state enable row level security;
+alter table foods drop constraint if exists foods_nutrition_source_check;
+alter table foods add constraint foods_nutrition_source_check
+  check (nutrition_source in ('open_food_facts', 'usda', 'ai_estimate', 'mixed', 'manual'));

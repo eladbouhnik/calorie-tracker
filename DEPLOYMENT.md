@@ -12,7 +12,7 @@
 
 | | |
 |---|---|
-| IP | `129.159.133.12` |
+| IP | `<server-ip>` |
 | User | `ubuntu` |
 | SSH key | `~/Downloads/ssh-key-2026-05-26.key` |
 | Code path | `/home/ubuntu/calorie-tracker` |
@@ -24,7 +24,7 @@
 ## SSH Into Server
 
 ```bash
-ssh -i ~/Downloads/ssh-key-2026-05-26.key ubuntu@129.159.133.12
+ssh -i ~/Downloads/ssh-key-2026-05-26.key ubuntu@<server-ip>
 ```
 
 ---
@@ -55,25 +55,47 @@ sudo systemctl status bot
 
 ---
 
-## Updating the Code
+## Updating the Code (recommended: deploy script)
+
+From your PC (PowerShell), after the branch is pushed to GitHub:
+
+```powershell
+setx BOT_SERVER "ubuntu@<server-ip>"     # once
+powershell -File scripts\deploy.ps1 -Branch main
+```
+
+Or on the server: `bash ~/calorie-tracker/scripts/deploy.sh main`
+
+The script pulls the branch, installs dependencies, runs the tests and
+`python -m calorie_tracker_bot.preflight`, restarts the service and checks the
+log for "Bot started". If anything fails before the restart, the running bot is
+left untouched; it prints the rollback command either way.
+
+Before the first deploy of v0.3, run `supabase/migrations/2026_12_bot_state_and_usda.sql`
+in the Supabase SQL editor (preflight fails until you do).
+
+To test a model on meals you already logged (read-only):
+`~/venv/bin/python scripts/compare_models.py --limit 20`
+
+## Updating the Code (manual options)
 
 ### Option A — Upload from local machine (simple)
 
 Run this on your **local machine** (not SSH):
 
 ```bash
-scp -i ~/Downloads/ssh-key-2026-05-26.key -r "C:/Users/96674/Desktop/Projects/calorie-tracker/calorie_tracker_bot" ubuntu@129.159.133.12:~/calorie-tracker/
+scp -i ~/Downloads/ssh-key-2026-05-26.key -r "<path-to-your-checkout>/calorie_tracker_bot" ubuntu@<server-ip>:~/calorie-tracker/
 ```
 
 Then restart:
 ```bash
-ssh -i ~/Downloads/ssh-key-2026-05-26.key ubuntu@129.159.133.12 "sudo systemctl restart bot"
+ssh -i ~/Downloads/ssh-key-2026-05-26.key ubuntu@<server-ip> "sudo systemctl restart bot"
 ```
 
 ### Option B — Edit directly on server
 
 ```bash
-ssh -i ~/Downloads/ssh-key-2026-05-26.key ubuntu@129.159.133.12
+ssh -i ~/Downloads/ssh-key-2026-05-26.key ubuntu@<server-ip>
 nano ~/calorie-tracker/calorie_tracker_bot/app.py
 sudo systemctl restart bot
 sudo journalctl -u bot -f   # verify no errors

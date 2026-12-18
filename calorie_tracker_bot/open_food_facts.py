@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 
-from .domain import OpenFoodFactsMatch
+from .domain import OpenFoodFactsMatch, Per100g
 from .nutrition import extract_nutrition_per_100g
 
 logger = logging.getLogger(__name__)
@@ -29,6 +29,59 @@ class OpenFoodFactsClient:
         self._cache: dict[str, tuple[OpenFoodFactsMatch | None, float]] = {}
         self._cache_ttl = cache_ttl_seconds
         self._cache_max = cache_max_size
+        self._client: httpx.AsyncClient | None = None
+
+    def _http(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=self.timeout_seconds, headers={"User-Agent": self.user_agent}
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+
+    async def get_product(self, barcode: str) -> OpenFoodFactsMatch | None:
+        """Exact product lookup by barcode (EAN/UPC)."""
+        key = f"barcode:{barcode}"
+        cached = self._cache.get(key, _CACHE_MISS)
+        if cached is not _CACHE_MISS:
+            result, ts = cached  # type: ignore[misc]
+            if time.time() - ts < self._cache_ttl:
+                return result
+        started = time.perf_counter()
+        try:
+            response = await self._http().get(
+                f"{self.base_url}/api/v2/product/{barcode}.json",
+                params={"fields": ",".join(_PRODUCT_FIELDS)},
+            )
+            if response.status_code == 404:
+                payload: dict[str, Any] = {}
+            else:
+                response.raise_for_status()
+                payload = response.json()
+        except Exception as exc:
+            logger.warning("Open Food Facts barcode lookup failed | error=%s", type(exc).__name__)
+            return None
+        product = payload.get("product") if payload.get("status") in (1, "1", "success_with_warnings", "success") else None
+        match = None
+        if product and self._has_useful_nutrition(product):
+            match = self._product_to_match(query=barcode, product=product, rank=0)
+            match = match.model_copy(update={"confidence": 0.95, "code": barcode})
+        logger.info(
+            "Open Food Facts barcode lookup | found=%s | product=%r | elapsed_ms=%s",
+            bool(match),
+            match.product_name if match else None,
+            int((time.perf_counter() - started) * 1000),
+        )
+        self._remember(key, match)
+        return match
+
+    def _remember(self, key: str, value: OpenFoodFactsMatch | None) -> None:
+        if len(self._cache) >= self._cache_max:
+            self._cache.pop(next(iter(self._cache)))
+        self._cache[key] = (value, time.time())
 
     async def search_best_match(self, query: str) -> OpenFoodFactsMatch | None:
         key = query.strip().lower()
@@ -51,9 +104,7 @@ class OpenFoodFactsClient:
         else:
             logger.info("Open Food Facts no match | query=%r", query)
 
-        if len(self._cache) >= self._cache_max:
-            self._cache.pop(next(iter(self._cache)))
-        self._cache[key] = (best, time.time())
+        self._remember(key, best)
         return best
 
     async def search(self, query: str, page_size: int = 5) -> list[OpenFoodFactsMatch]:
@@ -69,44 +120,30 @@ class OpenFoodFactsClient:
             "action": "process",
             "json": 1,
             "page_size": page_size,
-            "fields": ",".join(
-                [
-                    "code",
-                    "product_name",
-                    "generic_name",
-                    "brands",
-                    "nutriments",
-                    "ingredients_text",
-                    "allergens_tags",
-                    "labels_tags",
-                    "categories_tags",
-                ]
-            ),
+            "fields": ",".join(_PRODUCT_FIELDS),
         }
-        headers = {"User-Agent": self.user_agent}
-        async with httpx.AsyncClient(timeout=self.timeout_seconds, headers=headers) as client:
-            try:
-                response = await client.get(f"{self.base_url}/cgi/search.pl", params=params)
-                response.raise_for_status()
-                payload = response.json()
-            except httpx.HTTPStatusError as exc:
-                elapsed_ms = int((time.perf_counter() - started) * 1000)
-                logger.warning(
-                    "Open Food Facts search unavailable; falling back to AI estimate | query=%r | status=%s | elapsed_ms=%s",
-                    query,
-                    exc.response.status_code,
-                    elapsed_ms,
-                )
-                return []
-            except Exception as exc:
-                elapsed_ms = int((time.perf_counter() - started) * 1000)
-                logger.warning(
-                    "Open Food Facts search failed; falling back to AI estimate | query=%r | error=%s | elapsed_ms=%s",
-                    query,
-                    exc,
-                    elapsed_ms,
-                )
-                return []
+        try:
+            response = await self._http().get(f"{self.base_url}/cgi/search.pl", params=params)
+            response.raise_for_status()
+            payload = response.json()
+        except httpx.HTTPStatusError as exc:
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            logger.warning(
+                "Open Food Facts search unavailable; falling back | query=%r | status=%s | elapsed_ms=%s",
+                query,
+                exc.response.status_code,
+                elapsed_ms,
+            )
+            return []
+        except Exception as exc:
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            logger.warning(
+                "Open Food Facts search failed; falling back | query=%r | error=%s | elapsed_ms=%s",
+                query,
+                type(exc).__name__,
+                elapsed_ms,
+            )
+            return []
 
         products = payload.get("products") or []
         matches = [
@@ -162,6 +199,38 @@ class OpenFoodFactsClient:
         return "calories" in nutrition or any(
             key in nutrition for key in ("protein_g", "carbs_g", "fat_g")
         )
+
+
+_PRODUCT_FIELDS = [
+    "code",
+    "product_name",
+    "generic_name",
+    "brands",
+    "nutriments",
+    "ingredients_text",
+    "allergens_tags",
+    "labels_tags",
+    "categories_tags",
+]
+
+
+def match_per_100g(match: OpenFoodFactsMatch) -> Per100g | None:
+    values = match.nutrition_per_100g
+    if "calories" not in values:
+        if not any(k in values for k in ("protein_g", "carbs_g", "fat_g")):
+            return None
+        calories = 4 * values.get("protein_g", 0) + 4 * values.get("carbs_g", 0) + 9 * values.get("fat_g", 0)
+    else:
+        calories = values["calories"]
+    return Per100g(
+        calories=max(0.0, calories),
+        protein_g=max(0.0, values.get("protein_g", 0)),
+        carbs_g=max(0.0, values.get("carbs_g", 0)),
+        fat_g=max(0.0, values.get("fat_g", 0)),
+        sugar_g=max(0.0, values.get("sugar_g", 0)),
+        fiber_g=max(0.0, values.get("fiber_g", 0)),
+        sodium_mg=max(0.0, values.get("sodium_mg", 0)),
+    )
 
 
 def _simple_name_score(query: str, name: str) -> float:

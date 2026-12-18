@@ -35,3 +35,19 @@ class OpenAISchemaTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NewSchemaTests(unittest.TestCase):
+    def test_meal_items_schema_is_strict(self):
+        from calorie_tracker_bot.domain import FreeTextIntent, MealItems
+
+        for model in (MealItems, FreeTextIntent):
+            schema = _openai_strict_schema(model.model_json_schema())
+            self.assertFalse(schema["additionalProperties"])
+            for definition in schema.get("$defs", {}).values():
+                if "properties" in definition:
+                    self.assertEqual(set(definition["required"]), set(definition["properties"]))
+                    self.assertFalse(definition["additionalProperties"])
+            text = str(schema)
+            self.assertNotIn("'default'", text)
+            self.assertNotIn("minimum", text)
